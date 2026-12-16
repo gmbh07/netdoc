@@ -13,15 +13,13 @@ UniFi OS → Admins & Users → neuen Benutzer anlegen:
 ## 2. Installation
 
 ### Variante 0: Alles automatisch auf dem Proxmox-Host (empfohlen)
-Das Repo ist privat. Dafür ein GitHub-Token anlegen: GitHub → Settings → Developer settings → Fine-grained tokens,
-Zugriff nur auf dieses Repo, Berechtigung „Contents: Read-only“.
-
 Auf der Proxmox-Shell (als root):
 ```
-export GH_TOKEN=github_pat_XXXX
-bash -c "$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github.raw' \
-  https://api.github.com/repos/gmbh07/netdoc/contents/proxmox-install.sh)"
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/gmbh07/netdoc/main/proxmox-install.sh)"
 ```
+Beim Token-Prompt einfach Enter drücken (nur nötig, falls das Repo wieder privat gestellt wird: dann `GH_TOKEN`
+mit Lesezugriff „Contents: Read-only“ setzen).
+
 Das Skript fragt UniFi-Adresse, Benutzer und Passwort ab, legt einen Debian-12-LXC an (1 Kern, 512 MB, 4 GB), installiert NetDoc
 als Dienst und zeigt am Ende die Adresse an. Alle Werte (CTID, Storage, Bridge, feste IP, VLAN …) lassen sich per Umgebungsvariable
 vorgeben, siehe Kopf von `proxmox-install.sh`.

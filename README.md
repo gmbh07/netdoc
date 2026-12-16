@@ -20,9 +20,16 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/gmbh07/netdoc/main/proxm
 Beim Token-Prompt einfach Enter drücken (nur nötig, falls das Repo wieder privat gestellt wird: dann `GH_TOKEN`
 mit Lesezugriff „Contents: Read-only“ setzen).
 
-Das Skript fragt UniFi-Adresse, Benutzer und Passwort ab, legt einen Debian-12-LXC an (1 Kern, 512 MB, 4 GB), installiert NetDoc
-als Dienst und zeigt am Ende die Adresse an. Alle Werte (CTID, Storage, Bridge, feste IP, VLAN …) lassen sich per Umgebungsvariable
-vorgeben, siehe Kopf von `proxmox-install.sh`.
+Eine Eingabemaske führt durch die Einrichtung (alles vorbelegt, Enter übernimmt den Vorschlag):
+- **Ressourcen:** Container-ID, Hostname, CPU-Kerne, RAM, Disk, Storage (Auswahl)
+- **Netzwerk:** Bridge, DHCP oder feste IP mit Gateway, DNS, VLAN-Tag
+- **Zugänge:** Root-Passwort des Containers, UniFi-Konsole mit Benutzer und Passwort (mit Anmeldetest), optional Passwortschutz fürs Webinterface
+- **Zusammenfassung** zur Bestätigung vor dem Start
+
+Die UniFi-Konsole kann leer bleiben und später im Webinterface eingetragen werden.
+Für Automatisierung ohne Maske: `NONINTERACTIVE=1` und Werte per Umgebungsvariable, siehe Kopf von `proxmox-install.sh`.
+
+Nach der Installation zeigt das Skript die Adresse an.
 
 Update auf die neueste Version (Zugangsdaten und Datenbank bleiben erhalten):
 ```
@@ -53,6 +60,10 @@ Aufruf: `http://<IP des Containers>:8080`
 | Änderungslog | Neue/entfernte Geräte, IP-Wechsel, Umstecken auf anderen Port, Link up/down, Port-Profil, PoE, VLAN-Änderungen |
 | Druckansicht | Gesamte Dokumentation, A4 quer (Browser: Drucken oder PDF) |
 | Excel | `netzdoku-JJJJ-MM-TT.xlsx` mit je einem Blatt pro Bereich |
+| Einstellungen | UniFi-Konsole erstmals eintragen, ändern oder auf eine andere umstellen (Adresse, Benutzer, Passwort, Site, Intervall, Zertifikatsprüfung), mit „Verbindung testen“. Bei einer anderen Konsole die Option „Abgleichdaten verwerfen“ wählen: Log und Patchpanel-Einträge bleiben erhalten |
+
+Einstellungen aus dem Webinterface werden in der Datenbank gespeichert und haben Vorrang vor den Werten aus `/etc/netdoc.env`.
+Das Passwort liegt dort im Klartext (Datei nur für root lesbar). Deshalb einen eigenen Benutzer mit Lesezugriff verwenden.
 
 ## 4. Hinweise
 

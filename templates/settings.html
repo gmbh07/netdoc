@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Einstellungen: UniFi-Konsole</h1>
+<form id="f" class="card" style="max-width:640px">
+ <style>
+  .row{display:grid;grid-template-columns:200px 1fr;gap:8px;align-items:center;margin-bottom:10px}
+  .row input[type=text],.row input[type=password],.row input[type=number]{width:100%}
+  @media(max-width:560px){.row{grid-template-columns:1fr}}
+ </style>
+ <p class="mut">Hier kannst du die Konsole (z. B. UDM Pro Max) erstmals eintragen, ändern oder auf eine andere umstellen.
+  Das Passwort wird nie angezeigt. Ein leeres Feld lässt das gespeicherte Passwort unverändert.</p>
+ <div class="row"><label for="unifi_host">Adresse der Konsole</label><input type="text" id="unifi_host" value="{{ v.unifi_host }}" placeholder="https://192.168.1.1"></div>
+ <div class="row"><label for="unifi_user">Lokaler Benutzer</label><input type="text" id="unifi_user" value="{{ v.unifi_user }}" autocomplete="off"></div>
+ <div class="row"><label for="unifi_pass">Passwort</label><input type="password" id="unifi_pass" autocomplete="new-password" placeholder="{{ '(gespeichert, leer lassen = unverändert)' if has_pw else 'Passwort eingeben' }}"></div>
+ <div class="row"><label for="unifi_site">Site</label><input type="text" id="unifi_site" value="{{ v.unifi_site }}"></div>
+ <div class="row"><label for="poll_interval">Abfrageintervall (Sekunden)</label><input type="number" id="poll_interval" min="30" value="{{ v.poll_interval }}"></div>
+ <div class="row"><span></span><label><input type="checkbox" id="unifi_verify" {% if v.unifi_verify == 'true' %}checked{% endif %}> Zertifikat prüfen (bei selbstsigniertem Zertifikat aus)</label></div>
+ <div class="row"><span></span><label><input type="checkbox" id="log_presence" {% if v.log_presence == 'true' %}checked{% endif %}> Online/Offline-Wechsel von Clients ins Log schreiben</label></div>
+ <div class="row"><span></span><label><input type="checkbox" id="reset"> Es ist eine <b>andere</b> Konsole: bisherige Abgleichdaten verwerfen (Log und Patchpanel-Einträge bleiben)</label></div>
+ <div class="bar">
+  <button type="button" id="test">Verbindung testen</button>
+  <button type="submit" class="pri">Speichern</button>
+  <span id="msg"></span>
+ </div>
+</form>
+<script>
+function vals(){var o={};['unifi_host','unifi_user','unifi_pass','unifi_site','poll_interval'].forEach(function(i){o[i]=document.getElementById(i).value});
+ ['unifi_verify','log_presence','reset'].forEach(function(i){o[i]=document.getElementById(i).checked});return o}
+function post(u,b){return fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}).then(function(r){return r.json()})}
+var m=document.getElementById('msg');
+document.getElementById('test').onclick=function(){m.textContent='Teste …';m.className='mut';
+ post('/api/settings/test',vals()).then(function(r){m.textContent=r.msg;m.className=r.ok?'up':'err'}).catch(function(){m.textContent='Test fehlgeschlagen';m.className='err'})};
+document.getElementById('f').onsubmit=function(e){e.preventDefault();m.textContent='Speichere …';m.className='mut';
+ post('/api/settings',vals()).then(function(){m.textContent='Gespeichert. Erste Abfrage läuft, Status oben rechts.';m.className='up';document.getElementById('unifi_pass').value='';document.getElementById('reset').checked=false})
+ .catch(function(){m.textContent='Speichern fehlgeschlagen';m.className='err'})};
+</script>
+{% endblock %}

@@ -8,7 +8,7 @@
  <div class="bar" style="margin-top:12px">
   <button class="pri" id="poll">Jetzt abfragen</button>
   <span class="mut">Automatische Abfrage alle {{ st.interval // 60 }} min {{ st.interval % 60 }} s</span>
-  {% if st.state == 'error' %}<span class="err">{{ st.error }}</span>{% endif %}
+  {% if st.state == 'error' %}<span class="err">{{ st.error }}</span> <a href="/settings">Einstellungen öffnen</a>{% endif %}
  </div>
 </div>
 <div class="card wrap">

@@ -10,16 +10,35 @@ from openpyxl.styles import Font, Alignment, PatternFill
 from openpyxl.utils import get_column_letter
 
 E = os.environ.get
-HOST = (E("UNIFI_HOST") or "").rstrip("/")
-USER, PASS = E("UNIFI_USER", ""), E("UNIFI_PASS", "")
-SITE = E("UNIFI_SITE", "default")
-VERIFY = E("UNIFI_VERIFY", "false").lower() == "true"
-INTERVAL = max(30, int(E("POLL_INTERVAL", "300")))
-LOG_PRESENCE = E("LOG_PRESENCE", "false").lower() == "true"
 DB = E("DB_PATH", "/data/netdoc.db")
 UI_USER, UI_PASS = E("UI_USER", ""), E("UI_PASS", "")
-if not VERIFY:
-    urllib3.disable_warnings()
+urllib3.disable_warnings()
+
+# Einstellungen: in der Datenbank (Webinterface) gespeichert, Umgebungsvariablen dienen als Startwerte
+ENV = {"unifi_host": E("UNIFI_HOST", ""), "unifi_user": E("UNIFI_USER", ""), "unifi_pass": E("UNIFI_PASS", ""),
+       "unifi_site": E("UNIFI_SITE", "default"), "unifi_verify": E("UNIFI_VERIFY", "false"),
+       "poll_interval": E("POLL_INTERVAL", "300"), "log_presence": E("LOG_PRESENCE", "false")}
+
+
+def cfg(k):
+    try:
+        c = db(); r = c.execute("select v from settings where k=?", (k,)).fetchone(); c.close()
+        if r is not None:
+            return r["v"]
+    except sqlite3.Error:
+        pass
+    return ENV[k]
+
+
+def cbool(k):
+    return str(cfg(k)).lower() == "true"
+
+
+def interval():
+    try:
+        return max(30, int(cfg("poll_interval") or 300))
+    except ValueError:
+        return 300
 
 app = Flask(__name__)
 LOCK = threading.Lock()
@@ -53,7 +72,12 @@ def init_db():
     create table if not exists panel(id integer primary key autoincrement, name text, ports int);
     create table if not exists patch(panel_id int, port int, label text, sw_mac text, sw_port int, note text, primary key(panel_id,port));
     create table if not exists meta(k text primary key, v text);
+    create table if not exists settings(k text primary key, v text);
     """)
+    try:
+        os.chmod(DB, 0o600)  # enthält das UniFi-Passwort
+    except OSError:
+        pass
     if not c.execute("select 1 from panel").fetchone():
         c.execute("insert into panel(name,ports) values('Patchpanel 1',24)")
     c.commit(); c.close()
@@ -86,18 +110,24 @@ def rows(kind):
 
 # ---------------------------------------------------------------- UniFi
 class Unifi:
-    def __init__(self):
+    def __init__(self, host=None, user=None, pw=None, site=None, verify=None):
+        self.host = (cfg("unifi_host") if host is None else host).strip().rstrip("/")
+        if self.host and not self.host.startswith("http"):
+            self.host = "https://" + self.host
+        self.user = cfg("unifi_user") if user is None else user
+        self.pw = cfg("unifi_pass") if pw is None else pw
+        self.site = (cfg("unifi_site") if site is None else site) or "default"
         self.s = requests.Session()
-        self.s.verify = VERIFY
+        self.s.verify = cbool("unifi_verify") if verify is None else verify
         self.csrf = None
 
     def login(self):
-        r = self.s.post(f"{HOST}/api/auth/login", json={"username": USER, "password": PASS, "remember": True}, timeout=15)
+        r = self.s.post(f"{self.host}/api/auth/login", json={"username": self.user, "password": self.pw, "remember": True}, timeout=15)
         r.raise_for_status()
         self.csrf = r.headers.get("X-CSRF-Token") or r.headers.get("x-csrf-token")
 
     def get(self, path):
-        url = f"{HOST}/proxy/network/api/s/{SITE}/{path}"
+        url = f"{self.host}/proxy/network/api/s/{self.site}/{path}"
         for attempt in (0, 1):
             r = self.s.get(url, headers={"X-CSRF-Token": self.csrf} if self.csrf else {}, timeout=30)
             if r.status_code in (401, 403) and attempt == 0:
@@ -108,6 +138,11 @@ class Unifi:
 
 
 U = Unifi()
+
+
+def reset_unifi():
+    global U
+    U = Unifi()
 
 
 def collect():
@@ -221,7 +256,7 @@ def apply(c, snapshot):
                      for k, lab in TRACK[kind].items() if od.get(k) != new.get(k)]
             if diffs:
                 addlog(c, ts, kind, key, label(kind, new), "; ".join(diffs))
-            if not o["active"] and (kind != "client" or LOG_PRESENCE):
+            if not o["active"] and (kind != "client" or cbool("log_presence")):
                 addlog(c, ts, kind, key, label(kind, new), "wieder vorhanden" if kind != "client" else "wieder online")
             c.execute("update snap set data=?,active=1,last_seen=? where kind=? and key=?",
                       (json.dumps(new), ts, kind, key))
@@ -230,7 +265,7 @@ def apply(c, snapshot):
                 c.execute("update snap set active=0 where kind=? and key=?", (kind, key))
                 od = json.loads(o["data"])
                 if kind == "client":
-                    if LOG_PRESENCE:
+                    if cbool("log_presence"):
                         addlog(c, ts, kind, key, label(kind, od), "offline")
                 else:
                     addlog(c, ts, kind, key, label(kind, od), "nicht mehr vorhanden")
@@ -240,8 +275,8 @@ def apply(c, snapshot):
 
 
 def poll():
-    if not (HOST and USER):
-        c = db(); setm(c, "state", "error"); setm(c, "error", "UniFi nicht konfiguriert (UNIFI_HOST/USER/PASS)"); c.commit(); c.close()
+    if not (cfg("unifi_host") and cfg("unifi_user")):
+        c = db(); setm(c, "state", "error"); setm(c, "error", "Keine UniFi-Konsole eingerichtet (Einstellungen)"); c.commit(); c.close()
         return False
     with LOCK:
         c = db()
@@ -272,7 +307,8 @@ def loop():
             poll()
         except Exception:
             pass
-        time.sleep(INTERVAL)
+        for _ in range(interval() // 5):  # in kleinen Schritten warten, damit ein geändertes Intervall rasch greift
+            time.sleep(5)
 
 
 # ---------------------------------------------------------------- Abschnitte (HTML, Druck, Excel)
@@ -413,7 +449,7 @@ def auth():
 @app.context_processor
 def ctx():
     c = db()
-    st = {"state": getm(c, "state", "wait"), "last_ok": getm(c, "last_ok"), "error": getm(c, "error"), "interval": INTERVAL}
+    st = {"state": getm(c, "state", "wait"), "last_ok": getm(c, "last_ok"), "error": getm(c, "error"), "interval": interval()}
     c.close()
     return {"st": st}
 
@@ -503,6 +539,73 @@ def api_panel():
     elif a == "delete":
         c.execute("delete from patch where panel_id=?", (int(j["id"]),)); c.execute("delete from panel where id=?", (int(j["id"]),))
     c.commit(); c.close()
+    return jsonify(ok=True)
+
+
+SET_KEYS = ["unifi_host", "unifi_user", "unifi_site", "unifi_verify", "poll_interval", "log_presence"]
+
+
+def truthy(v):
+    return str(v).lower() in ("true", "1", "on", "yes")
+
+
+@app.route("/settings")
+def settings_page():
+    return render_template("settings.html", v={k: cfg(k) for k in SET_KEYS}, has_pw=bool(cfg("unifi_pass")))
+
+
+@app.post("/api/settings/test")
+def api_settings_test():
+    j = request.get_json(force=True)
+    try:
+        u = Unifi(j.get("unifi_host", ""), j.get("unifi_user", ""), j.get("unifi_pass") or cfg("unifi_pass"),
+                  j.get("unifi_site") or "default", truthy(j.get("unifi_verify")))
+        if not u.host or not u.user:
+            raise ValueError("Adresse und Benutzer angeben")
+        u.login()
+        devs, nets = u.get("stat/device"), u.get("rest/networkconf")
+        return jsonify(ok=True, msg=f"Verbindung OK: {len(devs)} Geräte, {len(nets)} Netzwerke gefunden")
+    except requests.exceptions.SSLError:
+        return jsonify(ok=False, msg="Zertifikat nicht vertrauenswürdig. „Zertifikat prüfen“ ausschalten (UDM nutzt meist ein selbstsigniertes).")
+    except requests.exceptions.ConnectionError:
+        return jsonify(ok=False, msg="Konsole nicht erreichbar (Adresse/Netzwerk/Firewall prüfen).")
+    except requests.exceptions.HTTPError as e:
+        code = e.response.status_code if e.response is not None else 0
+        hint = {401: "Anmeldung abgelehnt (Benutzer/Passwort prüfen)", 403: "Zugriff verweigert (Berechtigung des Benutzers prüfen)",
+                404: "Network-Anwendung oder Site nicht gefunden (Site-Name prüfen)"}.get(code, f"HTTP-Fehler {code}")
+        return jsonify(ok=False, msg=hint)
+    except Exception as e:
+        return jsonify(ok=False, msg=str(e)[:200])
+
+
+@app.post("/api/settings")
+def api_settings():
+    j = request.get_json(force=True)
+    vals = {k: str(j.get(k, "")).strip() for k in SET_KEYS}
+    if vals["unifi_host"] and not vals["unifi_host"].startswith("http"):
+        vals["unifi_host"] = "https://" + vals["unifi_host"]
+    vals["unifi_host"] = vals["unifi_host"].rstrip("/")
+    vals["unifi_site"] = vals["unifi_site"] or "default"
+    vals["unifi_verify"] = "true" if truthy(j.get("unifi_verify")) else "false"
+    vals["log_presence"] = "true" if truthy(j.get("log_presence")) else "false"
+    try:
+        vals["poll_interval"] = str(max(30, int(vals["poll_interval"] or 300)))
+    except ValueError:
+        vals["poll_interval"] = "300"
+    if j.get("unifi_pass"):
+        vals["unifi_pass"] = j["unifi_pass"]
+    old_host = cfg("unifi_host")
+    c = db()
+    for k, v in vals.items():
+        c.execute("insert or replace into settings values(?,?)", (k, v))
+    if truthy(j.get("reset")):  # andere Konsole: Abgleichdaten verwerfen, Log und Patchzuweisungen bleiben
+        c.execute("delete from snap"); c.execute("delete from meta where k in ('init','state','error')")
+        addlog(c, now(), "system", "", "NetDoc", f"UniFi-Konsole gewechselt: {old_host or '–'} → {vals['unifi_host']}")
+    else:
+        addlog(c, now(), "system", "", "NetDoc", f"UniFi-Einstellungen geändert ({vals['unifi_host']})")
+    c.commit(); c.close()
+    reset_unifi()
+    threading.Thread(target=poll, daemon=True).start()
     return jsonify(ok=True)
 
 

@@ -54,7 +54,7 @@ small,.mut{color:var(--mut)}.err{color:var(--err)}
  <nav>
   <a href="/">Übersicht</a><a href="/patch">Patchpanel</a><a href="/t/networks">Netzwerke</a>
   <a href="/t/devices">Geräte</a><a href="/t/switches">Switch-Ports</a><a href="/t/clients">Clients</a>
-  <a href="/t/log">Änderungslog</a><a href="/print">Druckansicht</a><a href="/export.xlsx">Excel</a>
+  <a href="/t/log">Änderungslog</a><a href="/print">Druckansicht</a><a href="/export.xlsx">Excel</a><a href="/settings">Einstellungen</a>
  </nav>
  <span class="st {{ st.state }}" title="{{ st.error }}">
   {% if st.state == 'ok' %}Abfrage OK · {{ st.last_ok }}{% elif st.state == 'error' %}Fehler: {{ st.error[:60] }}{% else %}wartet auf erste Abfrage{% endif %}

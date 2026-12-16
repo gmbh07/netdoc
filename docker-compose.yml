@@ -1,0 +1,12 @@
+services:
+  netdoc:
+    build: .
+    container_name: netdoc
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      TZ: Europe/Vienna
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/data

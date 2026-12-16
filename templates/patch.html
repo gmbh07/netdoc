@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="bar">
+ <h1 style="margin:0">Patchpanel</h1>
+ <form id="np" class="bar" style="margin:0">
+  <input name="name" placeholder="Neues Panel, z. B. Rack 1 / PP1">
+  <select name="ports"><option>12</option><option selected>24</option><option>48</option></select>
+  <button class="pri">Anlegen</button>
+ </form>
+ <span class="mut">Änderungen werden sofort gespeichert. Orange = Switch-Port mehrfach zugewiesen. ● = Link up.</span>
+</div>
+{% for p in panels %}
+<section class="card">
+ <div class="bar">
+  <h2>{{ p.name }} <small>({{ p.ports }} Ports)</small></h2>
+  <button data-act="edit" data-id="{{ p.id }}" data-name="{{ p.name }}" data-ports="{{ p.ports }}">Bearbeiten</button>
+  <button data-act="del" data-id="{{ p.id }}">Löschen</button>
+ </div>
+ <div class="wrap">
+ <table>
+  <thead><tr><th>Port</th><th>Bezeichnung / Dose</th><th>Switch / Port</th><th>Netz</th><th>Link</th><th>Endgerät</th><th>PoE</th><th>Notiz</th></tr></thead>
+  <tbody>
+  {% for r in p.rows %}
+  <tr data-panel="{{ p.id }}" data-port="{{ r.port }}" class="{{ 'dup' if r.dup }}">
+   <td class="n">{{ r.port }}</td>
+   <td><input class="lb" value="{{ r.label }}" placeholder="z. B. Büro 1 / Dose A3"></td>
+   <td>
+    <select class="sw"><option value="">–</option>
+     {% for g, opts in options %}<optgroup label="{{ g }}">
+      {% for v, l in opts %}<option value="{{ v }}"{% if v == r.sw %} selected{% endif %}>{{ l }}</option>{% endfor %}
+     </optgroup>{% endfor %}
+    </select>
+    {% if r.sw and not r.found %}<small class="err">Port nicht gefunden</small>{% endif %}
+   </td>
+   <td>{{ r.net or '–' }}</td>
+   <td class="{{ r.up }}">{{ r.link or '–' }}</td>
+   <td>{% for c in r.clients %}<div>{{ c.name }} <small>{{ c.ip }} · {{ c.mac }}</small></div>{% else %}–{% endfor %}</td>
+   <td>{{ r.poe or '–' }}</td>
+   <td><input class="nt" value="{{ r.note }}"></td>
+  </tr>
+  {% endfor %}
+  </tbody>
+ </table>
+ </div>
+</section>
+{% endfor %}
+<script>
+function api(b){return fetch('/api/panel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}).then(function(){location.reload()})}
+document.getElementById('np').onsubmit=function(e){e.preventDefault();var f=e.target;api({action:'add',name:f.name.value,ports:+f.ports.value})};
+document.querySelectorAll('button[data-act]').forEach(function(b){b.onclick=function(){
+ var d=b.dataset;
+ if(d.act==='del'){if(confirm('Panel samt Zuweisungen löschen?'))api({action:'delete',id:+d.id})}
+ else{var n=prompt('Name',d.name);if(n===null)return;var c=prompt('Anzahl Ports (1–96)',d.ports);if(c===null)return;api({action:'update',id:+d.id,name:n,ports:+c})}
+}});
+document.querySelectorAll('tr[data-port]').forEach(function(tr){
+ tr.querySelectorAll('input,select').forEach(function(el){el.addEventListener('change',function(){
+  fetch('/api/patch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+   panel:+tr.dataset.panel,port:+tr.dataset.port,label:tr.querySelector('.lb').value,
+   sw:tr.querySelector('.sw').value,note:tr.querySelector('.nt').value})
+  }).then(function(r){if(!r.ok)alert('Speichern fehlgeschlagen');else if(el.classList.contains('sw'))location.reload()});
+ })});
+});
+</script>
+{% endblock %}

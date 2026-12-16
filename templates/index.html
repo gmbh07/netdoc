@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block body %}
+<h1>Übersicht</h1>
+<div class="card">
+ <div class="stats">
+  {% for k, v in counts.items() %}<div class="stat"><b>{{ v }}</b>{{ k }}</div>{% endfor %}
+ </div>
+ <div class="bar" style="margin-top:12px">
+  <button class="pri" id="poll">Jetzt abfragen</button>
+  <span class="mut">Automatische Abfrage alle {{ st.interval // 60 }} min {{ st.interval % 60 }} s</span>
+  {% if st.state == 'error' %}<span class="err">{{ st.error }}</span>{% endif %}
+ </div>
+</div>
+<div class="card wrap">
+ <h2>Letzte Änderungen</h2>
+ <table>
+  <thead><tr><th>Zeit</th><th>Typ</th><th>Objekt</th><th>Änderung</th></tr></thead>
+  <tbody>
+  {% for l in log %}<tr><td>{{ l.ts }}</td><td>{{ KIND.get(l.kind, l.kind) }}</td><td>{{ l.label }}</td><td>{{ l.text }}</td></tr>
+  {% else %}<tr><td colspan="4" class="mut">Noch keine Einträge.</td></tr>{% endfor %}
+  </tbody>
+ </table>
+ <p><a href="/t/log">Gesamtes Log</a></p>
+</div>
+<script>
+document.getElementById('poll').onclick=function(){
+ this.disabled=true;this.textContent='Abfrage läuft …';
+ fetch('/api/poll',{method:'POST'}).then(()=>location.reload()).catch(()=>location.reload());
+};
+</script>
+{% endblock %}

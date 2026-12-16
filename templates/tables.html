@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block body %}
+{% if printmode %}
+<div class="bar noprint">
+ <button class="pri" onclick="window.print()">Drucken / als PDF speichern</button>
+ <span class="mut">Im Druckdialog „Querformat“ wählen. Hinweis: Kopf- und Fußzeilen ausschalten.</span>
+</div>
+<h1>Netzwerkdokumentation</h1>
+<p class="mut">Stand: {{ today }} · letzte erfolgreiche UniFi-Abfrage: {{ st.last_ok or '–' }}</p>
+{% else %}
+<div class="bar">
+ <h1 style="margin:0">{{ heading }}</h1>
+ <input class="noprint" id="q" placeholder="Filtern …" style="flex:1;max-width:320px">
+ {% if heading == 'Änderungslog' %}<a class="btn" href="/t/log?all=1">alle Einträge</a>{% endif %}
+</div>
+{% endif %}
+{% for s in sections %}
+<div class="card wrap">
+ <h2>{{ s.title }}</h2>
+ <table class="ft">
+  <thead><tr>{% for c in s.cols %}<th>{{ c }}</th>{% endfor %}</tr></thead>
+  <tbody>
+  {% for r in s.rows %}<tr>{% for v in r %}<td>{{ v }}</td>{% endfor %}</tr>
+  {% else %}<tr><td colspan="{{ s.cols|length }}" class="mut">Keine Daten.</td></tr>{% endfor %}
+  </tbody>
+ </table>
+</div>
+{% endfor %}
+<script>
+var q=document.getElementById('q');
+if(q)q.oninput=function(){var t=q.value.toLowerCase();document.querySelectorAll('table.ft tbody tr').forEach(function(r){r.style.display=r.textContent.toLowerCase().indexOf(t)<0?'none':''})};
+</script>
+{% endblock %}

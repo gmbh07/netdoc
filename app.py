@@ -1,5 +1,5 @@
 """NetDoc: Netzwerkdokumentation mit UniFi-Abfrage, Änderungslog und Patchpanel-Zuweisung."""
-import os, io, json, time, sqlite3, threading, ipaddress, hmac
+import os, io, json, time, sqlite3, threading, ipaddress, hmac, shutil, subprocess
 from datetime import datetime
 from collections import defaultdict
 
@@ -14,6 +14,16 @@ E = os.environ.get
 DB = E("DB_PATH", "/data/netdoc.db")
 UI_USER, UI_PASS = E("UI_USER", ""), E("UI_PASS", "")
 urllib3.disable_warnings()
+
+# Quelle für Updates, nur per Umgebungsvariable änderbar
+GH_REPO, GH_BRANCH, GH_TOKEN = E("GH_REPO") or "gmbh07/netdoc", E("GH_BRANCH") or "main", E("GH_TOKEN", "")
+UPD_UNIT = "netdoc-update.service"
+UPD_STATUS = os.path.join(os.path.dirname(DB), "update.status")
+try:
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERSION"), encoding="utf-8") as fh:
+        VERSION, VERSION_DATE = (fh.read().split() + ["", ""])[:2]
+except OSError:
+    VERSION = VERSION_DATE = ""
 
 # Einstellungen: in der Datenbank (Webinterface) gespeichert, Umgebungsvariablen dienen als Startwerte
 ENV = {"unifi_host": E("UNIFI_HOST", ""), "unifi_user": E("UNIFI_USER", ""), "unifi_pass": E("UNIFI_PASS", ""),
@@ -623,7 +633,8 @@ def needs_pw(host):
 
 @app.route("/settings")
 def settings_page():
-    return render_template("settings.html", v={k: cfg(k) for k in SET_KEYS}, has_pw=bool(cfg("unifi_pass")))
+    return render_template("settings.html", v={k: cfg(k) for k in SET_KEYS}, has_pw=bool(cfg("unifi_pass")),
+                           version=VERSION[:7], version_date=VERSION_DATE, can_update=can_update(), repo=GH_REPO)
 
 
 @app.post("/api/settings/test")
@@ -682,6 +693,79 @@ def api_settings():
         c.commit(); c.close()
         U = Unifi(); GEN += 1
     threading.Thread(target=poll, daemon=True).start()
+    return jsonify(ok=True)
+
+
+# ---------------------------------------------------------------- Update (ausgeführt von update.sh über systemd)
+def can_update():
+    return bool(shutil.which("systemctl")) and os.path.exists("/etc/systemd/system/" + UPD_UNIT)
+
+
+def update_state():
+    try:
+        with open(UPD_STATUS, encoding="utf-8") as fh:
+            state, msg = fh.read().strip().split("|", 1)
+    except (OSError, ValueError):
+        state, msg = "", ""
+    r = subprocess.run(["systemctl", "is-active", UPD_UNIT], capture_output=True, text=True, timeout=10)
+    if r.stdout.strip() in ("active", "activating"):
+        return "running", msg or "Update wird gestartet …"
+    if state == "running":
+        return "failed", "Update wurde unterbrochen, siehe: journalctl -u netdoc-update"
+    return state, msg
+
+
+def gh_api(path):
+    h = {"Accept": "application/vnd.github+json"}
+    if GH_TOKEN:
+        h["Authorization"] = f"Bearer {GH_TOKEN}"
+    r = requests.get(f"https://api.github.com/repos/{GH_REPO}/{path}", headers=h, timeout=15)
+    r.raise_for_status()
+    return r.json()
+
+
+def commit_info(c):
+    return {"sha": c["sha"][:7], "date": c["commit"]["committer"]["date"][:10], "msg": c["commit"]["message"].split("\n")[0]}
+
+
+@app.get("/api/update")
+def api_update_state():
+    state, msg = update_state() if can_update() else ("", "")
+    return jsonify(state=state, msg=msg)
+
+
+@app.post("/api/update/check")
+def api_update_check():
+    request.get_json()
+    try:
+        latest = gh_api(f"commits/{GH_BRANCH}")
+    except requests.exceptions.HTTPError as e:
+        code = e.response.status_code
+        hint = {403: "GitHub lehnt die Abfrage ab (Abfragelimit oder fehlende Rechte), bitte später erneut versuchen.",
+                404: f"Repo {GH_REPO} oder Branch {GH_BRANCH} nicht gefunden."}.get(code, f"GitHub antwortet mit Fehler {code}.")
+        return jsonify(ok=False, msg=hint)
+    except requests.exceptions.RequestException:
+        return jsonify(ok=False, msg="GitHub nicht erreichbar (Internetzugang prüfen).")
+    changes, newer = [], latest["sha"] != VERSION
+    if newer and VERSION:
+        try:
+            changes = [commit_info(c) for c in reversed(gh_api(f"compare/{VERSION}...{latest['sha']}")["commits"])][:20]
+        except (requests.exceptions.RequestException, KeyError):
+            pass  # installierter Stand auf GitHub unbekannt: nur die neueste Version zeigen
+    return jsonify(ok=True, newer=newer, latest=commit_info(latest), changes=changes or [commit_info(latest)])
+
+
+@app.post("/api/update/start")
+def api_update_start():
+    request.get_json()
+    if not can_update():
+        return jsonify(ok=False, msg="Diese Installation kann sich nicht selbst aktualisieren."), 400
+    if update_state()[0] != "running":
+        with open(UPD_STATUS, "w"):  # Ergebnis des letzten Updates verwerfen
+            pass
+        r = subprocess.run(["systemctl", "start", UPD_UNIT], capture_output=True, text=True, timeout=30)
+        if r.returncode:
+            return jsonify(ok=False, msg=f"Update konnte nicht gestartet werden: {r.stderr.strip()[:200]}"), 500
     return jsonify(ok=True)
 
 

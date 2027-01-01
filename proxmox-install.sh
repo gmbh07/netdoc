@@ -88,10 +88,12 @@ fetch_and_install() {  # $1 = CTID
     rm -rf /tmp/netdoc-src && mkdir -p /tmp/netdoc-src
     auth=()
     [ -n "$GH_TOKEN" ] && auth=(-H "Authorization: Bearer $GH_TOKEN")
+    sha="$(curl -fsSL "${auth[@]}" -H "Accept: application/vnd.github.sha" "https://api.github.com/repos/$GH_REPO/commits/$GH_BRANCH" || true)"
     curl -fsSL "${auth[@]}" -H "Accept: application/vnd.github+json" \
-      "https://api.github.com/repos/$GH_REPO/tarball/$GH_BRANCH" -o /tmp/netdoc.tgz \
+      "https://api.github.com/repos/$GH_REPO/tarball/${sha:-$GH_BRANCH}" -o /tmp/netdoc.tgz \
       || { echo "Download vom GitHub-Repo fehlgeschlagen (Repo öffentlich? sonst GH_TOKEN setzen)"; exit 1; }
     tar -xzf /tmp/netdoc.tgz -C /tmp/netdoc-src --strip-components=1
+    [ -z "$sha" ] || { echo "$sha"; date -r /tmp/netdoc-src/app.py +%F; } > /tmp/netdoc-src/VERSION
     cd /tmp/netdoc-src && bash install.sh
     rm -rf /tmp/netdoc-src /tmp/netdoc.tgz
   '
@@ -228,6 +230,8 @@ tmp="$(mktemp)"
   env_line LOG_PRESENCE false
   env_line UI_USER "$UI_USER"
   env_line UI_PASS "$UI_PASS"
+  env_line GH_REPO "$GH_REPO"      # Quelle für Updates aus dem Webinterface
+  env_line GH_BRANCH "$GH_BRANCH"
 } > "$tmp"
 pct push "$CTID" "$tmp" /etc/netdoc.env --perms 600
 rm -f "$tmp"
@@ -238,5 +242,5 @@ fetch_and_install "$CTID"
 IP="$(pct exec "$CTID" -- hostname -I | awk '{print $1}')"
 MSG="NetDoc läuft unter  http://$IP:8080"
 [ -n "$UNIFI_HOST" ] || MSG="$MSG\n\nUniFi-Konsole noch eintragen: Webinterface → Einstellungen."
-MSG="$MSG\n\nUpdate später auf dem Proxmox-Host:\nbash -c \"\$(curl -fsSL https://raw.githubusercontent.com/$GH_REPO/$GH_BRANCH/proxmox-install.sh)\" -- update $CTID"
+MSG="$MSG\n\nUpdate später: Webinterface → Einstellungen, oder auf dem Proxmox-Host:\nbash -c \"\$(curl -fsSL https://raw.githubusercontent.com/$GH_REPO/$GH_BRANCH/proxmox-install.sh)\" -- update $CTID"
 say "Fertig."; info "$MSG"; echo -e "$MSG"

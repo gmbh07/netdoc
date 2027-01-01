@@ -4,6 +4,8 @@
 <div class="card">
  <div class="stats">
   {% for k, v in counts.items() %}<div class="stat"><b>{{ v }}</b>{{ k }}</div>{% endfor %}
+  <a class="stat" href="/unknown"><b>{{ unknown }}</b>Unbekannte Geräte</a>
+  <a class="stat{{ ' err' if conflicts }}" href="/ip"><b>{{ conflicts }}</b>IP-Konflikte</a>
  </div>
  <div class="bar" style="margin-top:12px">
   <button class="pri" id="poll">Jetzt abfragen</button>

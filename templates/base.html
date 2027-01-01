@@ -32,6 +32,7 @@ button.pri{background:var(--ac);color:#fff;border-color:var(--ac)}
 .stats{display:flex;gap:10px;flex-wrap:wrap}
 .stat{flex:1;min-width:110px;padding:10px;border:1px solid var(--bd);border-radius:8px}
 .stat b{display:block;font-size:22px}
+a.stat{color:inherit;text-decoration:none}a.stat:hover{background:var(--bg)}a.stat.err{color:var(--err)}
 .up{color:var(--ok)}.down{color:var(--mut)}
 tr.dup td{background:rgba(217,119,6,.15)}
 small,.mut{color:var(--mut)}.err{color:var(--err)}
@@ -52,8 +53,8 @@ small,.mut{color:var(--mut)}.err{color:var(--err)}
 <header>
  <b>NetDoc</b>
  <nav>
-  <a href="/">Übersicht</a><a href="/patch">Patchpanel</a><a href="/t/networks">Netzwerke</a>
-  <a href="/t/devices">Geräte</a><a href="/t/switches">Switch-Ports</a><a href="/t/clients">Clients</a>
+  <a href="/">Übersicht</a><a href="/patch">Patchpanel</a><a href="/t/networks">Netzwerke</a><a href="/ip">IP-Übersicht</a>
+  <a href="/t/devices">Geräte</a><a href="/t/switches">Switch-Ports</a><a href="/t/clients">Clients</a><a href="/unknown">Unbekannte Geräte</a>
   <a href="/t/log">Änderungslog</a><a href="/print">Druckansicht</a><a href="/export.xlsx">Excel</a><a href="/settings">Einstellungen</a>
  </nav>
  <span class="st {{ st.state }}" title="{{ st.error }}">

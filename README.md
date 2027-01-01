@@ -63,6 +63,8 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/gmbh07/netdoc/main/proxm
 |---|---|
 | Übersicht | Status der Abfrage, Anzahl Objekte, letzte Änderungen, Button „Jetzt abfragen“ |
 | Patchpanel | Panels anlegen, je Port Bezeichnung/Dose, Switch-Port wählen, Notiz. Netz, Link, PoE und angeschlossenes Endgerät (Name, IP, MAC) kommen automatisch von UniFi |
+| IP-Übersicht | Je Netz: Raster mit belegten und freien Adressen, DHCP-Bereich, feste IPs aus UniFi, nächste freie Adresse außerhalb des DHCP-Bereichs, IP-Konflikte. Adressen lassen sich mit Bezeichnung, MAC und Notiz reservieren (nur in NetDoc, UniFi bleibt unverändert) |
+| Unbekannte Geräte | Alle Clients, die du noch nicht als bekannt markiert hast, mit Hersteller und Erstsichtung. Beim ersten Öffnen sind das alle: einmal prüfen und gesammelt bestätigen, danach fallen neue Geräte auf |
 | Netzwerke / Geräte / Switch-Ports / Clients | Tabellen mit Filter |
 | Änderungslog | Neue/entfernte Geräte, IP-Wechsel, Umstecken auf anderen Port, Link up/down, Port-Profil, PoE, VLAN-Änderungen |
 | Druckansicht | Gesamte Dokumentation, A4 quer (Browser: Drucken oder PDF) |
@@ -78,5 +80,7 @@ Das Passwort liegt dort im Klartext (Datei nur für root lesbar). Deshalb einen 
 - Beim ersten Lauf wird nur ein Erstimport protokolliert, danach jede Änderung.
 - Clients, die offline gehen, bleiben als „offline“ mit letztem Anschluss in der Liste (Log nur mit `LOG_PRESENCE=true`).
 - Protect-Kameras und PoE-Geräte erscheinen als Clients am Switch-Port. Protect-Funksensoren hängen nicht im Netzwerk und tauchen daher nicht auf.
+- IP-Konflikte erkennt NetDoc aus den UniFi-Daten: zwei Geräte gleichzeitig mit derselben IP oder ein fremdes Gerät auf einer reservierten oder in UniFi fest vergebenen Adresse. Geräte mit statischer IP, die UniFi nicht sieht, bitte selbst reservieren.
+- Smartphones nutzen oft zufällige MAC-Adressen und können dadurch mehrfach als unbekannt erscheinen (Kennzeichen „zufällige MAC“).
 - Die Weboberfläche hat ohne `UI_USER`/`UI_PASS` keinen Passwortschutz. Nur im internen Netz betreiben.
-- Fehlersuche: `/api/raw?path=stat/device` (auch `stat/sta`, `rest/networkconf`, `rest/portconf`) zeigt die Rohdaten der UDM.
+- Fehlersuche: `/api/raw?path=stat/device` (auch `stat/sta`, `rest/networkconf`, `rest/portconf`, `rest/user`) zeigt die Rohdaten der UDM.

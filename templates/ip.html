@@ -1,0 +1,93 @@
+{% extends "base.html" %}
+{% block body %}
+<style>
+ .g{display:grid;grid-template-columns:repeat(32,1fr);gap:2px;margin-bottom:10px}
+ .g button{padding:0;height:26px;font-size:11px;border-radius:4px;border:1px solid var(--bd);background:var(--card);color:var(--mut);font-variant-numeric:tabular-nums}
+ .k{display:inline-block;width:16px;height:16px;border-radius:4px;border:1px solid var(--bd);vertical-align:middle;margin-right:5px;text-align:center;font:700 11px/14px system-ui}
+ .g .online,.k.online{background:#2563eb;border-color:#2563eb;color:#fff}
+ .g .conflict,.k.conflict{background:#dc2626;border-color:#dc2626;color:#fff;font-weight:700}
+ .g .fixed,.k.fixed{border:2px solid var(--ac);color:var(--tx);font-weight:600}
+ .g .offline,.k.offline{background:rgba(37,99,235,.22);border-color:rgba(37,99,235,.45);color:var(--tx)}
+ @media(prefers-color-scheme:dark){.g .offline,.k.offline{background:rgba(96,165,250,.35);border-color:rgba(96,165,250,.6)}}
+ .g .dhcp,.k.dhcp{background:var(--bd);border-color:var(--bd);color:var(--tx)}
+ .g .none{visibility:hidden}
+ .g button:hover,.g button:focus-visible,.g .sel{outline:2px solid var(--tx);outline-offset:1px;position:relative}
+ .lg{display:flex;gap:14px;flex-wrap:wrap;margin-bottom:10px;font-size:12px}
+ #inf{min-height:3em;margin:0 0 8px}
+ #rf{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px;align-items:end}
+ #rf label{font-size:12px;color:var(--mut)}#rf input{width:100%;color:var(--tx)}
+ tr.sel td{background:rgba(37,99,235,.14)}tr.cur td{font-weight:600}
+ @media(max-width:900px){.g{grid-template-columns:repeat(16,1fr)}}
+ @media(max-width:480px){.g{grid-template-columns:repeat(8,1fr)}}
+</style>
+<h1>IP-Übersicht</h1>
+{% if not cur %}<div class="card mut">Noch keine Netze mit IPv4-Subnetz vorhanden. Nach der ersten erfolgreichen UniFi-Abfrage erscheinen sie hier.</div>{% else %}
+<div class="card wrap">
+ <table>
+  <thead><tr><th>Netz</th><th>VLAN</th><th>Subnetz</th><th>DHCP-Bereich</th><th>Belegt</th><th>Online</th><th>Frei ohne DHCP</th><th>Nächste freie</th><th>Konflikte</th></tr></thead>
+  <tbody>{% for n in nets %}<tr{% if n.key == cur.key %} class="cur"{% endif %}>
+   <td><a href="/ip?net={{ n.key|urlencode }}" style="color:var(--ac)">{{ n.name }}</a></td><td>{{ n.vlan or '–' }}</td><td>{{ n.subnet }}</td>
+   <td>{% if n.dhcp %}{{ n.dhcp }} <small>({{ n.pool_used }} von {{ n.pool|length }} belegt)</small>{% else %}aus{% endif %}</td>
+   <td>{{ n.used|length }}</td><td>{{ n.online }}</td><td>{{ n.free }}</td><td>{{ n.next or 'keine' }}</td>
+   <td{% if n.conflicts %} class="err"{% endif %}>{{ n.conflicts|length or '–' }}</td></tr>{% endfor %}</tbody>
+ </table>
+</div>
+{% for n in nets %}{% for e in n.conflicts %}{% if loop.first %}<div class="card"><h2 class="err">IP-Konflikte in {{ n.name }}</h2><ul style="margin:0;padding-left:18px">{% endif %}
+ <li><b>{{ e.ip }}</b>: {{ e.conflicts|join('; ') }}</li>{% if loop.last %}</ul></div>{% endif %}{% endfor %}{% endfor %}
+
+<div class="card">
+ <h2>{{ cur.name }} <small>{{ cur.subnet }}</small></h2>
+ {% if grid %}
+ <div class="lg"><span><i class="k online"></i>online</span><span><i class="k offline"></i>offline, zuletzt bekannt</span><span><i class="k fixed"></i>reserviert, feste IP oder Gateway</span>
+  <span><i class="k dhcp"></i>frei im DHCP-Bereich</span><span><i class="k"></i>frei</span><span><i class="k conflict">!</i>Konflikt</span></div>
+ {% for prefix, cells in grid %}
+ {% if grid|length > 1 %}<small>{{ prefix }}.x</small>{% endif %}
+ <div class="g">{% for c in cells %}<button type="button" class="{{ c.state }}" data-ip="{{ c.ip }}" data-t="{{ c.text }}" aria-label="{{ c.ip }}: {{ c.text }}"{% if c.state == 'none' %} tabindex="-1"{% endif %}>{{ c.last }}{{ '!' if c.state == 'conflict' }}</button>{% endfor %}</div>
+ {% endfor %}
+ <p id="inf" class="mut">Adresse antippen oder darüberfahren, um Einzelheiten zu sehen.</p>
+ {% else %}<p class="mut">Das Netz ist für ein Raster zu groß, die belegten Adressen stehen in der Tabelle.</p>{% endif %}
+ <h2>Adresse reservieren</h2>
+ <form id="rf">
+  <label>IP-Adresse<input id="r_ip" required value="{{ cur.next }}"></label>
+  <label>Bezeichnung<input id="r_name" required maxlength="60" placeholder="z. B. Drucker Büro"></label>
+  <label>MAC (optional)<input id="r_mac" placeholder="aa:bb:cc:dd:ee:ff"></label>
+  <label>Notiz<input id="r_note" maxlength="200"></label>
+  <span><button class="pri">Speichern</button> <button type="button" id="r_del" hidden>Reservierung löschen</button></span>
+ </form>
+ <p class="mut" style="margin-bottom:0">{% if cur.next %}Vorgeschlagen ist die nächste freie Adresse außerhalb des DHCP-Bereichs. {% else %}Außerhalb des DHCP-Bereichs ist keine Adresse frei. {% endif %}Die Reservierung gilt nur in NetDoc, in UniFi wird nichts geändert. <span id="rm" class="err"></span></p>
+</div>
+
+<div class="card wrap">
+ <div class="bar"><h2>Belegte Adressen</h2><input id="q" placeholder="Filtern …" style="max-width:320px"></div>
+ <table id="ut">
+  <thead><tr><th>IP</th><th>Status</th><th>Name</th><th>MAC</th><th>Hersteller / Modell</th><th>Anschluss</th><th>Zuletzt gesehen</th><th>Hinweis</th></tr></thead>
+  <tbody>{% for e in cur.used.values() %}<tr data-ip="{{ e.ip }}"><td>{{ e.ip }}</td><td class="{{ {'online':'up','conflict':'err'}.get(e.state, 'down') }}">{{ e.status }}</td>
+   <td>{{ e.name }}</td><td>{{ e.mac }}</td><td>{{ e.vendor }}</td><td>{{ e.where }}</td><td>{{ e.seen }}</td><td>{{ (e.conflicts + e.notes)|join('; ') }}</td></tr>{% endfor %}</tbody>
+ </table>
+</div>
+{% endif %}
+{% if lost %}<div class="card wrap"><h2>Reservierungen ohne passendes Netz</h2>
+ <table><thead><tr><th>IP</th><th>Bezeichnung</th><th>MAC</th><th>Notiz</th><th></th></tr></thead>
+ <tbody>{% for r in lost %}<tr><td>{{ r.ip }}</td><td>{{ r.name }}</td><td>{{ r.mac }}</td><td>{{ r.note }}</td><td><button type="button" data-del="{{ r.ip }}">Löschen</button></td></tr>{% endfor %}</tbody></table></div>{% endif %}
+<script>
+var R={{ res|tojson }},$=function(i){return document.getElementById(i)};
+function save(b,done){return fetch('/api/ip',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}).then(function(r){return r.json()})
+ .then(function(r){if(r.ok)location.reload();else alert(r.msg)}).catch(function(){alert('Speichern fehlgeschlagen')})}
+function del(ip){if(confirm('Reservierung für '+ip+' löschen?'))save({action:'delete',ip:ip})}
+document.querySelectorAll('button[data-del]').forEach(function(b){b.onclick=function(){del(b.dataset.del)}});
+if($('rf')){
+ var inf=$('inf'),chosen=null,hint=inf&&inf.textContent;
+ var show=function(b){inf.textContent='';var s=document.createElement('b');s.textContent=b.dataset.ip;inf.append(s,' · '+b.dataset.t)};
+ var fill=function(ip){var r=R[ip]||{};$('r_ip').value=ip;$('r_name').value=r.name||'';$('r_mac').value=r.mac||'';$('r_note').value=r.note||'';$('r_del').hidden=!R[ip]};
+ var pick=function(ip){document.querySelectorAll('.sel').forEach(function(x){x.classList.remove('sel')});
+  document.querySelectorAll('.g [data-ip="'+ip+'"],#ut tr[data-ip="'+ip+'"]').forEach(function(x){x.classList.add('sel');if(x.dataset.t){chosen=x;show(x)}});fill(ip)};
+ document.querySelectorAll('.g button').forEach(function(b){b.onpointerenter=b.onfocus=function(){show(b)};b.onclick=function(){pick(b.dataset.ip)};
+  b.onpointerleave=function(){if(chosen)show(chosen);else inf.textContent=hint}});
+ document.querySelectorAll('#ut tbody tr').forEach(function(t){t.onclick=function(){if(!String(getSelection()))pick(t.dataset.ip)}});
+ $('r_ip').onchange=function(){$('r_del').hidden=!R[this.value.trim()]};
+ $('rf').onsubmit=function(e){e.preventDefault();save({ip:$('r_ip').value,name:$('r_name').value,mac:$('r_mac').value,note:$('r_note').value})};
+ $('r_del').onclick=function(){del($('r_ip').value.trim())};
+ $('q').oninput=function(){var t=this.value.toLowerCase();document.querySelectorAll('#ut tbody tr').forEach(function(r){r.style.display=r.textContent.toLowerCase().indexOf(t)<0?'none':''})};
+}
+</script>
+{% endblock %}

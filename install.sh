@@ -6,10 +6,12 @@ set -euo pipefail
 [ "$(id -u)" = 0 ] || { echo "Bitte als root ausführen (sudo bash install.sh)"; exit 1; }
 
 apt-get update
-apt-get install -y python3 python3-venv tzdata
+apt-get install -y python3 python3-venv tzdata curl ca-certificates
 
 install -d /opt/netdoc /var/lib/netdoc
-cp -r app.py requirements.txt templates /opt/netdoc/
+cp -r app.py requirements.txt templates update.sh /opt/netdoc/
+# VERSION (Commit und Datum) legen proxmox-install.sh und update.sh an, im ZIP fehlt die Datei
+if [ -f VERSION ]; then cp VERSION /opt/netdoc/; else rm -f /opt/netdoc/VERSION; fi
 python3 -m venv /opt/netdoc/venv
 /opt/netdoc/venv/bin/pip install --no-cache-dir -r /opt/netdoc/requirements.txt
 
@@ -36,6 +38,18 @@ RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
+EOF
+
+# Eigener Dienst für Updates aus dem Webinterface: läuft weiter, während netdoc neu startet
+cat > /etc/systemd/system/netdoc-update.service <<'EOF'
+[Unit]
+Description=NetDoc Update
+
+[Service]
+Type=exec
+EnvironmentFile=-/etc/netdoc.env
+ExecStart=/bin/bash /opt/netdoc/update.sh
+RuntimeMaxSec=1800
 EOF
 
 systemctl daemon-reload

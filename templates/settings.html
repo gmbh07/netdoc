@@ -8,7 +8,8 @@
   @media(max-width:560px){.row{grid-template-columns:1fr}}
  </style>
  <p class="mut">Hier kannst du die Konsole (z. B. UDM Pro Max) erstmals eintragen, ändern oder auf eine andere umstellen.
-  Das Passwort wird nie angezeigt. Ein leeres Feld lässt das gespeicherte Passwort unverändert.</p>
+  Das Passwort wird nie angezeigt. Ein leeres Feld lässt das gespeicherte Passwort unverändert.
+  Bei einer neuen Adresse muss es erneut eingegeben werden.</p>
  <div class="row"><label for="unifi_host">Adresse der Konsole</label><input type="text" id="unifi_host" value="{{ v.unifi_host }}" placeholder="https://192.168.1.1"></div>
  <div class="row"><label for="unifi_user">Lokaler Benutzer</label><input type="text" id="unifi_user" value="{{ v.unifi_user }}" autocomplete="off"></div>
  <div class="row"><label for="unifi_pass">Passwort</label><input type="password" id="unifi_pass" autocomplete="new-password" placeholder="{{ '(gespeichert, leer lassen = unverändert)' if has_pw else 'Passwort eingeben' }}"></div>
@@ -23,6 +24,18 @@
   <span id="msg"></span>
  </div>
 </form>
+<div class="card" style="max-width:640px">
+ <h2>Update</h2>
+ <p>Installierte Version: {% if version %}<b>{{ version }}</b> vom {{ version_date }}{% else %}unbekannt{% endif %}</p>
+ <div class="bar">
+  <button type="button" id="ucheck">Nach Updates suchen</button>
+  {% if can_update %}<button type="button" class="pri" id="ustart" hidden>Jetzt aktualisieren</button>{% endif %}
+  <span id="umsg"></span>
+ </div>
+ <ul id="ulist" style="margin:0;padding-left:18px"></ul>
+ <p class="mut" style="margin-bottom:0">{% if can_update %}Quelle: github.com/{{ repo }}. Einstellungen und Datenbank bleiben erhalten. Startet die neue Version nicht, wird die vorherige wiederhergestellt.
+ {% else %}Diese Installation (z. B. Docker) wird auf dem Host aktualisiert: <code>git pull &amp;&amp; docker compose up -d --build</code>{% endif %}</p>
+</div>
 <script>
 function vals(){var o={};['unifi_host','unifi_user','unifi_pass','unifi_site','poll_interval'].forEach(function(i){o[i]=document.getElementById(i).value});
  ['unifi_verify','log_presence','reset'].forEach(function(i){o[i]=document.getElementById(i).checked});return o}
@@ -31,7 +44,26 @@ var m=document.getElementById('msg');
 document.getElementById('test').onclick=function(){m.textContent='Teste …';m.className='mut';
  post('/api/settings/test',vals()).then(function(r){m.textContent=r.msg;m.className=r.ok?'up':'err'}).catch(function(){m.textContent='Test fehlgeschlagen';m.className='err'})};
 document.getElementById('f').onsubmit=function(e){e.preventDefault();m.textContent='Speichere …';m.className='mut';
- post('/api/settings',vals()).then(function(){m.textContent='Gespeichert. Erste Abfrage läuft, Status oben rechts.';m.className='up';document.getElementById('unifi_pass').value='';document.getElementById('reset').checked=false})
+ post('/api/settings',vals()).then(function(r){if(!r.ok){m.textContent=r.msg;m.className='err';return}m.textContent='Gespeichert. Erste Abfrage läuft, Status oben rechts.';m.className='up';document.getElementById('unifi_pass').value='';document.getElementById('reset').checked=false})
  .catch(function(){m.textContent='Speichern fehlgeschlagen';m.className='err'})};
+
+var um=document.getElementById('umsg'),uc=document.getElementById('ucheck'),us=document.getElementById('ustart'),ul=document.getElementById('ulist');
+function say(t,c){um.textContent=t;um.className=c||'mut'}
+uc.onclick=function(){say('Suche …');ul.textContent='';if(us)us.hidden=true;
+ post('/api/update/check',{}).then(function(r){
+  if(!r.ok){say(r.msg,'err');return}
+  if(!r.newer){say('NetDoc ist aktuell.','up');return}
+  say('Neue Version '+r.latest.sha+' vom '+r.latest.date+' verfügbar:');if(us)us.hidden=false;
+  r.changes.forEach(function(c){var li=document.createElement('li');li.textContent=c.date+': '+c.msg;ul.appendChild(li)});
+ }).catch(function(){say('Suche fehlgeschlagen','err')})};
+function watch(){uc.disabled=true;if(us)us.hidden=true;
+ fetch('/api/update').then(function(r){return r.json()}).then(function(r){
+  if(r.state==='ok'){say(r.msg+' Seite wird neu geladen …','up');setTimeout(function(){location.reload()},2500);return}
+  if(r.state==='failed'){say(r.msg,'err');uc.disabled=false;return}
+  say(r.msg||'Update läuft …');setTimeout(watch,2000);
+ }).catch(function(){say('NetDoc startet neu …');setTimeout(watch,2000)})}
+if(us)us.onclick=function(){if(!confirm('NetDoc jetzt aktualisieren? Das Webinterface ist dabei kurz nicht erreichbar.'))return;
+ say('Update wird gestartet …');post('/api/update/start',{}).then(function(r){if(r.ok)watch();else say(r.msg,'err')}).catch(function(){say('Start fehlgeschlagen','err')})};
+fetch('/api/update').then(function(r){return r.json()}).then(function(r){if(r.state==='running')watch()}).catch(function(){});
 </script>
 {% endblock %}

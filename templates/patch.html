@@ -26,11 +26,12 @@
    <td><input class="lb" value="{{ r.label }}" placeholder="z. B. Büro 1 / Dose A3"></td>
    <td>
     <select class="sw"><option value="">–</option>
+     {% if r.sw and not r.found %}<option value="{{ r.sw }}" selected>{{ r.sw_name }} (nicht gefunden)</option>{% endif %}
      {% for g, opts in options %}<optgroup label="{{ g }}">
       {% for v, l in opts %}<option value="{{ v }}"{% if v == r.sw %} selected{% endif %}>{{ l }}</option>{% endfor %}
      </optgroup>{% endfor %}
     </select>
-    {% if r.sw and not r.found %}<small class="err">Port nicht gefunden</small>{% endif %}
+    {% if r.sw and not r.found %}<small class="err">Port derzeit nicht gefunden, Zuweisung bleibt erhalten</small>{% endif %}
    </td>
    <td>{{ r.net or '–' }}</td>
    <td class="{{ r.up }}">{{ r.link or '–' }}</td>
@@ -45,19 +46,23 @@
 </section>
 {% endfor %}
 <script>
-function api(b){return fetch('/api/panel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}).then(function(){location.reload()})}
+function api(b){return fetch('/api/panel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)})
+ .then(function(r){if(r.ok){location.reload();return}return r.json().then(function(j){alert(j.msg)})}).catch(function(){alert('Speichern fehlgeschlagen')})}
 document.getElementById('np').onsubmit=function(e){e.preventDefault();var f=e.target;api({action:'add',name:f.name.value,ports:+f.ports.value})};
 document.querySelectorAll('button[data-act]').forEach(function(b){b.onclick=function(){
  var d=b.dataset;
  if(d.act==='del'){if(confirm('Panel samt Zuweisungen löschen?'))api({action:'delete',id:+d.id})}
- else{var n=prompt('Name',d.name);if(n===null)return;var c=prompt('Anzahl Ports (1–96)',d.ports);if(c===null)return;api({action:'update',id:+d.id,name:n,ports:+c})}
+ else{var n=prompt('Name',d.name);if(n===null)return;var c=prompt('Anzahl Ports (1–96)',d.ports);if(c===null)return;
+  c=c.trim();if(!/^\d+$/.test(c)||+c<1||+c>96){alert('Bitte eine Zahl von 1 bis 96 eingeben.');return}
+  api({action:'update',id:+d.id,name:n,ports:+c})}
 }});
 document.querySelectorAll('tr[data-port]').forEach(function(tr){
  tr.querySelectorAll('input,select').forEach(function(el){el.addEventListener('change',function(){
   fetch('/api/patch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
    panel:+tr.dataset.panel,port:+tr.dataset.port,label:tr.querySelector('.lb').value,
    sw:tr.querySelector('.sw').value,note:tr.querySelector('.nt').value})
-  }).then(function(r){if(!r.ok)alert('Speichern fehlgeschlagen');else if(el.classList.contains('sw'))location.reload()});
+  }).then(function(r){if(!r.ok)alert('Speichern fehlgeschlagen');else if(el.classList.contains('sw'))location.reload()})
+   .catch(function(){alert('Speichern fehlgeschlagen: NetDoc nicht erreichbar')});
  })});
 });
 </script>

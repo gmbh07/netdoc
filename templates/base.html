@@ -60,6 +60,7 @@ small,.mut{color:var(--mut)}.err{color:var(--err)}
   {% if st.state == 'ok' %}Abfrage OK · {{ st.last_ok }}{% elif st.state == 'error' %}Fehler: {{ st.error[:60] }}{% else %}wartet auf erste Abfrage{% endif %}
  </span>
 </header>
+{% if ui_open %}<p class="err noprint" style="margin:12px 16px 0"><b>Kein Passwortschutz aktiv:</b> UI_USER ist gesetzt, UI_PASS aber leer. Passwort in der Konfiguration (/etc/netdoc.env bzw. .env) eintragen und NetDoc neu starten.</p>{% endif %}
 <main>{% block body %}{% endblock %}</main>
 </body>
 </html>

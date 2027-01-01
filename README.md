@@ -17,8 +17,7 @@ Auf der Proxmox-Shell (als root):
 ```
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/gmbh07/netdoc/main/proxmox-install.sh)"
 ```
-Beim Token-Prompt einfach Enter drücken (nur nötig, falls das Repo wieder privat gestellt wird: dann `GH_TOKEN`
-mit Lesezugriff „Contents: Read-only“ setzen).
+Nur falls das Repo wieder privat gestellt wird: Umgebungsvariable `GH_TOKEN` mit Lesezugriff „Contents: Read-only“ setzen.
 
 Eine Eingabemaske führt durch die Einrichtung (alles vorbelegt, Enter übernimmt den Vorschlag):
 - **Ressourcen:** Container-ID, Hostname, CPU-Kerne, RAM, Disk, Storage (Auswahl)
@@ -30,11 +29,6 @@ Die UniFi-Konsole kann leer bleiben und später im Webinterface eingetragen werd
 Für Automatisierung ohne Maske: `NONINTERACTIVE=1` und Werte per Umgebungsvariable, siehe Kopf von `proxmox-install.sh`.
 
 Nach der Installation zeigt das Skript die Adresse an.
-
-Update auf die neueste Version (Zugangsdaten und Datenbank bleiben erhalten):
-```
-bash proxmox-install.sh update <CTID>
-```
 
 ### Variante A: LXC ohne Docker (ressourcenschonend)
 1. Debian-12-LXC auf Proxmox anlegen (unprivilegiert, 512 MB RAM, 2 GB Disk, feste IP).
@@ -50,6 +44,19 @@ Die Datenbank liegt im Ordner `./data` (regelmäßig sichern, z. B. über Proxmo
 
 Aufruf: `http://<IP des Containers>:8080`
 
+### Update
+
+**Im Webinterface:** Einstellungen → „Nach Updates suchen“ → „Jetzt aktualisieren“. NetDoc zeigt vorher, was sich geändert hat.
+Zugangsdaten und Datenbank bleiben erhalten, die Datenbank wird zusätzlich nach `/var/lib/netdoc/netdoc.db.vor-update` gesichert.
+Startet die neue Version nicht, wird die vorherige automatisch wiederhergestellt. Protokoll: `/var/lib/netdoc/update.log`.
+
+**Auf dem Proxmox-Host** (einmalig nötig, wenn die installierte Version die Update-Funktion noch nicht hat):
+```
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/gmbh07/netdoc/main/proxmox-install.sh)" -- update <CTID>
+```
+
+**Docker:** Das Webinterface zeigt neue Versionen nur an. Aktualisieren im Projektordner: `git pull && docker compose up -d --build`
+
 ## 3. Bedienung
 
 | Seite | Zweck |
@@ -60,7 +67,7 @@ Aufruf: `http://<IP des Containers>:8080`
 | Änderungslog | Neue/entfernte Geräte, IP-Wechsel, Umstecken auf anderen Port, Link up/down, Port-Profil, PoE, VLAN-Änderungen |
 | Druckansicht | Gesamte Dokumentation, A4 quer (Browser: Drucken oder PDF) |
 | Excel | `netzdoku-JJJJ-MM-TT.xlsx` mit je einem Blatt pro Bereich |
-| Einstellungen | UniFi-Konsole erstmals eintragen, ändern oder auf eine andere umstellen (Adresse, Benutzer, Passwort, Site, Intervall, Zertifikatsprüfung), mit „Verbindung testen“. Bei einer anderen Konsole die Option „Abgleichdaten verwerfen“ wählen: Log und Patchpanel-Einträge bleiben erhalten |
+| Einstellungen | UniFi-Konsole erstmals eintragen, ändern oder auf eine andere umstellen (Adresse, Benutzer, Passwort, Site, Intervall, Zertifikatsprüfung), mit „Verbindung testen“. Bei einer anderen Konsole die Option „Abgleichdaten verwerfen“ wählen: Log und Patchpanel-Einträge bleiben erhalten. Außerdem: nach Updates suchen und aktualisieren |
 
 Einstellungen aus dem Webinterface werden in der Datenbank gespeichert und haben Vorrang vor den Werten aus `/etc/netdoc.env`.
 Das Passwort liegt dort im Klartext (Datei nur für root lesbar). Deshalb einen eigenen Benutzer mit Lesezugriff verwenden.

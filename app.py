@@ -1,11 +1,12 @@
 """NetDoc: Netzwerkdokumentation mit UniFi-Abfrage, Änderungslog und Patchpanel-Zuweisung."""
-import os, io, json, time, sqlite3, threading, ipaddress, hmac
+import os, io, json, time, sqlite3, threading, ipaddress, hmac, shutil, subprocess
 from datetime import datetime
 from collections import defaultdict
 
 import requests, urllib3
 from flask import Flask, render_template, request, jsonify, Response, send_file, abort
 from openpyxl import Workbook
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Font, Alignment, PatternFill
 from openpyxl.utils import get_column_letter
 
@@ -13,6 +14,16 @@ E = os.environ.get
 DB = E("DB_PATH", "/data/netdoc.db")
 UI_USER, UI_PASS = E("UI_USER", ""), E("UI_PASS", "")
 urllib3.disable_warnings()
+
+# Quelle für Updates, nur per Umgebungsvariable änderbar
+GH_REPO, GH_BRANCH, GH_TOKEN = E("GH_REPO") or "gmbh07/netdoc", E("GH_BRANCH") or "main", E("GH_TOKEN", "")
+UPD_UNIT = "netdoc-update.service"
+UPD_STATUS = os.path.join(os.path.dirname(DB), "update.status")
+try:
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERSION"), encoding="utf-8") as fh:
+        VERSION, VERSION_DATE = (fh.read().split() + ["", ""])[:2]
+except OSError:
+    VERSION = VERSION_DATE = ""
 
 # Einstellungen: in der Datenbank (Webinterface) gespeichert, Umgebungsvariablen dienen als Startwerte
 ENV = {"unifi_host": E("UNIFI_HOST", ""), "unifi_user": E("UNIFI_USER", ""), "unifi_pass": E("UNIFI_PASS", ""),
@@ -40,8 +51,16 @@ def interval():
     except ValueError:
         return 300
 
+
+def norm_host(h):
+    h = (h or "").strip().rstrip("/")
+    return h if not h or h.lower().startswith(("http://", "https://")) else "https://" + h
+
+
 app = Flask(__name__)
-LOCK = threading.Lock()
+LOCK = threading.Lock()   # höchstens eine UniFi-Abfrage gleichzeitig
+WLOCK = threading.Lock()  # kurz gehalten: Ergebnis übernehmen bzw. Einstellungen wechseln
+GEN = 0                   # zählt bei jeder Änderung der Einstellungen hoch
 
 KIND = {"network": "Netzwerk", "device": "Gerät", "port": "Port", "client": "Client"}
 TRACK = {
@@ -111,9 +130,7 @@ def rows(kind):
 # ---------------------------------------------------------------- UniFi
 class Unifi:
     def __init__(self, host=None, user=None, pw=None, site=None, verify=None):
-        self.host = (cfg("unifi_host") if host is None else host).strip().rstrip("/")
-        if self.host and not self.host.startswith("http"):
-            self.host = "https://" + self.host
+        self.host = norm_host(cfg("unifi_host") if host is None else host)
         self.user = cfg("unifi_user") if user is None else user
         self.pw = cfg("unifi_pass") if pw is None else pw
         self.site = (cfg("unifi_site") if site is None else site) or "default"
@@ -134,35 +151,38 @@ class Unifi:
                 self.login()
                 continue
             r.raise_for_status()
-            return r.json().get("data", [])
+            j = r.json()
+            meta = j.get("meta") or {}
+            if meta.get("rc", "ok") != "ok":
+                raise RuntimeError(f"UniFi meldet einen Fehler: {meta.get('msg') or meta['rc']}")
+            return j.get("data", [])
 
 
 U = Unifi()
 
 
-def reset_unifi():
-    global U
-    U = Unifi()
-
-
-def collect():
-    nets = U.get("rest/networkconf")
-    devs = U.get("stat/device")
-    sta = U.get("stat/sta")
+def collect(u):
+    nets = u.get("rest/networkconf")
+    devs = u.get("stat/device")
+    sta = u.get("stat/sta")
     try:
-        pcs = U.get("rest/portconf")
+        pcs = u.get("rest/portconf")
     except Exception:
-        pcs = []
+        pcs = None  # Profile unbekannt: apply() behält die bisherigen
     netname = {n["_id"]: n.get("name", "?") for n in nets}
-    pcname = {p["_id"]: p.get("name", "") for p in pcs}
+    pcname = {p["_id"]: p.get("name", "") for p in pcs or []}
     devname = {d["mac"]: (d.get("name") or d.get("model") or d["mac"]) for d in devs}
     out = {"network": {}, "device": {}, "port": {}, "client": {}}
 
     for n in nets:
         if n.get("purpose") == "wan":
             continue
+        if n.get("vlan_enabled") and n.get("vlan"):
+            vlan = str(n["vlan"])
+        else:
+            vlan = "" if "vpn" in (n.get("purpose") or "") else "1"  # VPN-Netze haben kein VLAN
         out["network"][n["_id"]] = dict(
-            name=n.get("name", "?"), vlan=str(n.get("vlan")) if n.get("vlan_enabled") and n.get("vlan") else "1",
+            name=n.get("name", "?"), vlan=vlan,
             subnet=n.get("ip_subnet", ""), purpose=n.get("purpose", ""),
             enabled="ja" if n.get("enabled", True) else "nein")
 
@@ -181,7 +201,7 @@ def collect():
             out["port"][f"{mac}/{idx}"] = dict(
                 sw_mac=mac, sw_name=name, idx=idx, name=p.get("name", ""), up="up" if p.get("up") else "down",
                 speed=p.get("speed", 0), poe=poe, poe_power=p.get("poe_power", ""),
-                profile=pcname.get(p.get("portconf_id"), ""), net=netname.get(p.get("native_networkconf_id"), ""),
+                profile=None if pcs is None else pcname.get(p.get("portconf_id"), ""), net=netname.get(p.get("native_networkconf_id"), ""),
                 media=p.get("media", ""), uplink=bool(p.get("is_uplink")), clients=[], client_detail=[])
 
     for c in sta:
@@ -216,7 +236,7 @@ def fmt(v):
 
 def label(kind, d):
     if kind == "network":
-        return f"{d['name']} (VLAN {d['vlan']})"
+        return f"{d['name']} (VLAN {d['vlan']})" if d["vlan"] else d["name"]
     if kind == "device":
         return d["name"]
     if kind == "port":
@@ -231,19 +251,25 @@ def describe(kind, d):
     if kind == "device":
         return f"{d['name']} · {d['model']} · {d['ip'] or '–'} · {d['mac']}"
     if kind == "network":
-        return f"{d['name']} · VLAN {d['vlan']} · {d['subnet'] or '–'}"
+        return f"{d['name']} · VLAN {d['vlan'] or '–'} · {d['subnet'] or '–'}"
     return label(kind, d)
 
 
 def apply(c, snapshot):
     ts = now()
     init = getm(c, "init") == ""
+    presence = cbool("log_presence")
     new_devs = set()
     for kind in ("network", "device", "port", "client"):
         items = snapshot[kind]
+        # Ohne log_presence auch am Port nicht protokollieren, wer gerade online ist.
+        # Neue und umgesteckte Clients erscheinen weiterhin als eigener Eintrag.
+        track = {k: lab for k, lab in TRACK[kind].items() if presence or (kind, k) != ("port", "clients")}
         old = {r["key"]: r for r in c.execute("select * from snap where kind=?", (kind,))}
         for key, new in items.items():
             o = old.get(key)
+            if kind == "port" and new["profile"] is None:
+                new["profile"] = (json.loads(o["data"]).get("profile") if o else "") or ""
             if o is None:
                 c.execute("insert into snap values(?,?,?,?,?,?)", (kind, key, json.dumps(new), 1, ts, ts))
                 if kind == "device":
@@ -253,10 +279,10 @@ def apply(c, snapshot):
                 continue
             od = json.loads(o["data"])
             diffs = [f"{lab}: {fmt(od.get(k))} → {fmt(new.get(k))}"
-                     for k, lab in TRACK[kind].items() if od.get(k) != new.get(k)]
+                     for k, lab in track.items() if od.get(k) != new.get(k)]
             if diffs:
                 addlog(c, ts, kind, key, label(kind, new), "; ".join(diffs))
-            if not o["active"] and (kind != "client" or cbool("log_presence")):
+            if not o["active"] and (kind != "client" or presence):
                 addlog(c, ts, kind, key, label(kind, new), "wieder vorhanden" if kind != "client" else "wieder online")
             c.execute("update snap set data=?,active=1,last_seen=? where kind=? and key=?",
                       (json.dumps(new), ts, kind, key))
@@ -265,7 +291,7 @@ def apply(c, snapshot):
                 c.execute("update snap set active=0 where kind=? and key=?", (kind, key))
                 od = json.loads(o["data"])
                 if kind == "client":
-                    if cbool("log_presence"):
+                    if presence:
                         addlog(c, ts, kind, key, label(kind, od), "offline")
                 else:
                     addlog(c, ts, kind, key, label(kind, od), "nicht mehr vorhanden")
@@ -275,29 +301,43 @@ def apply(c, snapshot):
 
 
 def poll():
-    if not (cfg("unifi_host") and cfg("unifi_user")):
-        c = db(); setm(c, "state", "error"); setm(c, "error", "Keine UniFi-Konsole eingerichtet (Einstellungen)"); c.commit(); c.close()
-        return False
     with LOCK:
-        c = db()
-        try:
-            snapshot = collect()
-            prev = getm(c, "state")
-            apply(c, snapshot)
-            if prev == "error":
-                addlog(c, now(), "system", "", "NetDoc", "UniFi-Abfrage wieder erfolgreich")
-            setm(c, "last_ok", now()); setm(c, "state", "ok"); setm(c, "error", "")
-            c.commit()
-            return True
-        except Exception as e:
-            c.rollback()
-            if getm(c, "state") != "error":
-                addlog(c, now(), "system", "", "NetDoc", f"UniFi-Abfrage fehlgeschlagen: {str(e)[:200]}")
-            setm(c, "state", "error"); setm(c, "error", str(e)[:300])
-            c.commit()
-            return False
-        finally:
-            c.close()
+        with WLOCK:
+            gen, u = GEN, U
+        snapshot, err, configured = None, None, bool(u.host and u.user)
+        if configured:
+            try:
+                snapshot = collect(u)
+            except Exception as e:
+                err = e
+        with WLOCK:
+            if gen != GEN:  # Einstellungen während der Abfrage geändert: Ergebnis der alten Konsole verwerfen
+                return False
+            c = db()
+            try:
+                if not configured:
+                    setm(c, "state", "error"); setm(c, "error", "Keine UniFi-Konsole eingerichtet (Einstellungen)"); c.commit()
+                    return False
+                if err:
+                    raise err
+                if not snapshot["device"] and c.execute("select 1 from snap where kind='device' and active=1").fetchone():
+                    raise RuntimeError("Konsole lieferte keine Geräte, Abgleich übersprungen")
+                prev = getm(c, "state")
+                apply(c, snapshot)
+                if prev == "error":
+                    addlog(c, now(), "system", "", "NetDoc", "UniFi-Abfrage wieder erfolgreich")
+                setm(c, "last_ok", now()); setm(c, "state", "ok"); setm(c, "error", "")
+                c.commit()
+                return True
+            except Exception as e:
+                c.rollback()
+                if getm(c, "state") != "error":
+                    addlog(c, now(), "system", "", "NetDoc", f"UniFi-Abfrage fehlgeschlagen: {str(e)[:200]}")
+                setm(c, "state", "error"); setm(c, "error", str(e)[:300])
+                c.commit()
+                return False
+            finally:
+                c.close()
 
 
 def loop():
@@ -307,8 +347,10 @@ def loop():
             poll()
         except Exception:
             pass
-        for _ in range(interval() // 5):  # in kleinen Schritten warten, damit ein geändertes Intervall rasch greift
+        waited = 0
+        while waited < interval():  # in kleinen Schritten warten, damit ein geändertes Intervall rasch greift
             time.sleep(5)
+            waited += 5
 
 
 # ---------------------------------------------------------------- Abschnitte (HTML, Druck, Excel)
@@ -334,9 +376,9 @@ def link_text(d):
 
 
 def sec_networks():
-    d = sorted([x[0] for x in rows("network") if x[1]], key=lambda n: int(n["vlan"]) if n["vlan"].isdigit() else 0)
+    d = sorted([x[0] for x in rows("network") if x[1]], key=lambda n: int(n["vlan"]) if n["vlan"].isdigit() else 9999)
     return {"sheet": "Netzwerke", "title": "Netzwerke / VLANs", "cols": ["Name", "VLAN", "Subnetz", "Zweck", "Aktiv"],
-            "rows": [[n["name"], n["vlan"], n["subnet"], n["purpose"], n["enabled"]] for n in d]}
+            "rows": [[n["name"], n["vlan"] or "–", n["subnet"], n["purpose"], n["enabled"]] for n in d]}
 
 
 def sec_devices():
@@ -378,31 +420,44 @@ def sec_log(full=False, limit=500):
             "rows": [[x["ts"], KIND.get(x["kind"], x["kind"]), x["label"], x["text"]] for x in r]}
 
 
+def switch_names():
+    """Anzeigename je Switch-MAC. Bei Gleichnamigen kommt die MAC dazu, ein entfernter Switch
+    verändert den Namen seines Nachfolgers nicht."""
+    sw = {}
+    for d, a, _, _ in rows("port"):
+        sw[d["sw_mac"]] = (d["sw_name"], sw.get(d["sw_mac"], ("", 0))[1] or a)
+    cnt = defaultdict(int)
+    for n, a in sw.values():
+        cnt[n] += 1 if a else 0
+    return {m: n if cnt[n] == (1 if a else 0) else f"{n} ({m})" for m, (n, a) in sw.items()}
+
+
 def patch_rows(pid, n):
     c = db()
     pm = {r["port"]: r for r in c.execute("select * from patch where panel_id=?", (pid,))}
     c.close()
-    ports = {f"{d['sw_mac']}|{d['idx']}": d for d, a, _, _ in rows("port")}
+    ports = {f"{d['sw_mac']}|{d['idx']}": (d, a) for d, a, _, _ in rows("port")}
+    names = switch_names()
     out = []
     for i in range(1, n + 1):
         p = pm.get(i)
         sw = f"{p['sw_mac']}|{p['sw_port']}" if p and p["sw_mac"] else ""
-        d = ports.get(sw) if sw else None
-        out.append(dict(port=i, label=p["label"] if p else "", note=p["note"] if p else "", sw=sw, found=bool(d),
-                        sw_name=f"{d['sw_name']} / Port {d['idx']}" if d else "",
+        d, active = ports.get(sw, (None, 0)) if sw else (None, 0)
+        out.append(dict(port=i, label=p["label"] if p else "", note=p["note"] if p else "", sw=sw, found=bool(active),
+                        sw_name=f"{names.get(p['sw_mac'], p['sw_mac'])} / Port {p['sw_port']}" if sw else "",
                         net=d["net"] if d else "", up=d["up"] if d else "", link=link_text(d) if d else "",
                         poe=poe_text(d) if d else "", clients=d["client_detail"] if d else []))
     return out
 
 
 def port_options():
-    g = defaultdict(list)
+    g, names = defaultdict(list), switch_names()
     for d, a, _, _ in rows("port"):
         if not a:
             continue
         nm = d.get("name") or ""
         lab = f"Port {d['idx']}" + (f" – {nm}" if nm and nm != f"Port {d['idx']}" else "") + (" ●" if d["up"] == "up" else "")
-        g[d["sw_name"]].append((d["idx"], f"{d['sw_mac']}|{d['idx']}", lab))
+        g[names[d["sw_mac"]]].append((d["idx"], f"{d['sw_mac']}|{d['idx']}", lab))
     return [(k, [(v, l) for _, v, l in sorted(x)]) for k, x in sorted(g.items())]
 
 
@@ -442,8 +497,10 @@ def auth():
     if not UI_PASS:
         return
     a = request.authorization
-    if not a or not (hmac.compare_digest(a.username or "", UI_USER) and hmac.compare_digest(a.password or "", UI_PASS)):
-        return Response("Anmeldung erforderlich", 401, {"WWW-Authenticate": 'Basic realm="NetDoc"'})
+    # als Bytes vergleichen, compare_digest lehnt Text mit Umlauten ab
+    if not a or not (hmac.compare_digest((a.username or "").encode(), UI_USER.encode())
+                     and hmac.compare_digest((a.password or "").encode(), UI_PASS.encode())):
+        return Response("Anmeldung erforderlich", 401, {"WWW-Authenticate": 'Basic realm="NetDoc", charset="UTF-8"'})
 
 
 @app.context_processor
@@ -451,7 +508,7 @@ def ctx():
     c = db()
     st = {"state": getm(c, "state", "wait"), "last_ok": getm(c, "last_ok"), "error": getm(c, "error"), "interval": interval()}
     c.close()
-    return {"st": st}
+    return {"st": st, "ui_open": bool(UI_USER and not UI_PASS)}
 
 
 @app.route("/")
@@ -483,24 +540,33 @@ def print_page():
     return render_template("tables.html", heading="Netzwerkdokumentation", sections=all_sections(), printmode=True, today=now())
 
 
+def xl(v):
+    """Wert für eine Excel-Zelle: ohne None und ohne in Excel unzulässige Steuerzeichen."""
+    return ILLEGAL_CHARACTERS_RE.sub("", v) if isinstance(v, str) else ("" if v is None else v)
+
+
 @app.route("/export.xlsx")
 def export_xlsx():
     wb = Workbook(); wb.remove(wb.active)
     widths = defaultdict(lambda: defaultdict(int))
     for s in all_sections(full_log=True):
-        ws = wb[s["sheet"]] if s["sheet"] in wb.sheetnames else wb.create_sheet(s["sheet"])
-        if ws.cell(1, 1).value is not None:
-            ws.append([])
-        ws.append([s["title"]]); ws.cell(ws.max_row, 1).font = Font(bold=True, size=12)
+        if s["sheet"] in wb.sheetnames:
+            ws = wb[s["sheet"]]; ws.append([])
+        else:
+            ws = wb.create_sheet(s["sheet"])
+        ws.append([xl(s["title"])]); ws.cell(ws.max_row, 1).font = Font(bold=True, size=12)
         ws.append(s["cols"]); r = ws.max_row
         for i, h in enumerate(s["cols"], 1):
             cell = ws.cell(r, i); cell.font = Font(bold=True, color="FFFFFF"); cell.fill = PatternFill("solid", fgColor="305496")
             widths[ws.title][i] = max(widths[ws.title][i], len(h))
         for row in s["rows"]:
-            ws.append(["" if v is None else v for v in row])
+            row = [xl(v) for v in row]
+            ws.append(row)
             for i, v in enumerate(row, 1):
-                ws.cell(ws.max_row, i).alignment = Alignment(wrap_text=True, vertical="top")
-                longest = max((len(x) for x in str(v if v is not None else "").split("\n")), default=0)
+                cell = ws.cell(ws.max_row, i); cell.alignment = Alignment(wrap_text=True, vertical="top")
+                if isinstance(v, str) and cell.data_type != "s":  # z. B. Name mit „=“ am Anfang: Text, keine Formel
+                    cell.data_type = "s"; cell.quotePrefix = True
+                longest = max((len(x) for x in str(v).split("\n")), default=0)
                 widths[ws.title][i] = max(widths[ws.title][i], longest)
     for name, w in widths.items():
         for i, n in w.items():
@@ -515,9 +581,11 @@ def api_poll():
     return jsonify(ok=poll())
 
 
+# get_json() bewusst ohne force=True: Der verlangte Content-Type application/json verhindert,
+# dass fremde Webseiten über den Browser eines Benutzers Anfragen auslösen (CSRF).
 @app.post("/api/patch")
 def api_patch():
-    j = request.get_json(force=True)
+    j = request.get_json()
     mac, idx = (j.get("sw") or "|").split("|")[:2] if j.get("sw") else ("", "")
     c = db()
     c.execute("""insert into patch(panel_id,port,label,sw_mac,sw_port,note) values(?,?,?,?,?,?)
@@ -530,8 +598,14 @@ def api_patch():
 
 @app.post("/api/panel")
 def api_panel():
-    j = request.get_json(force=True); a = j.get("action"); c = db()
-    n = max(1, min(96, int(j.get("ports", 24) or 24)))
+    j = request.get_json(); a = j.get("action")
+    try:
+        n = int(j.get("ports", 24))
+    except (TypeError, ValueError):
+        n = 0
+    if a in ("add", "update") and not 1 <= n <= 96:
+        return jsonify(ok=False, msg="Die Anzahl der Ports muss zwischen 1 und 96 liegen."), 400
+    c = db()
     if a == "add":
         c.execute("insert into panel(name,ports) values(?,?)", ((j.get("name") or "Patchpanel")[:60], n))
     elif a == "update":
@@ -545,18 +619,29 @@ def api_panel():
 SET_KEYS = ["unifi_host", "unifi_user", "unifi_site", "unifi_verify", "poll_interval", "log_presence"]
 
 
+PW_MSG = "Bei einer neuen Adresse bitte auch das Passwort eingeben."
+
+
 def truthy(v):
     return str(v).lower() in ("true", "1", "on", "yes")
 
 
+def needs_pw(host):
+    """Das gespeicherte Passwort darf nur an die Konsole gehen, für die es eingegeben wurde."""
+    return bool(host and cfg("unifi_pass") and host != norm_host(cfg("unifi_host")))
+
+
 @app.route("/settings")
 def settings_page():
-    return render_template("settings.html", v={k: cfg(k) for k in SET_KEYS}, has_pw=bool(cfg("unifi_pass")))
+    return render_template("settings.html", v={k: cfg(k) for k in SET_KEYS}, has_pw=bool(cfg("unifi_pass")),
+                           version=VERSION[:7], version_date=VERSION_DATE, can_update=can_update(), repo=GH_REPO)
 
 
 @app.post("/api/settings/test")
 def api_settings_test():
-    j = request.get_json(force=True)
+    j = request.get_json()
+    if not j.get("unifi_pass") and needs_pw(norm_host(j.get("unifi_host"))):
+        return jsonify(ok=False, msg=PW_MSG)
     try:
         u = Unifi(j.get("unifi_host", ""), j.get("unifi_user", ""), j.get("unifi_pass") or cfg("unifi_pass"),
                   j.get("unifi_site") or "default", truthy(j.get("unifi_verify")))
@@ -580,11 +665,11 @@ def api_settings_test():
 
 @app.post("/api/settings")
 def api_settings():
-    j = request.get_json(force=True)
+    j = request.get_json()
     vals = {k: str(j.get(k, "")).strip() for k in SET_KEYS}
-    if vals["unifi_host"] and not vals["unifi_host"].startswith("http"):
-        vals["unifi_host"] = "https://" + vals["unifi_host"]
-    vals["unifi_host"] = vals["unifi_host"].rstrip("/")
+    vals["unifi_host"] = norm_host(vals["unifi_host"])
+    if not j.get("unifi_pass") and needs_pw(vals["unifi_host"]):
+        return jsonify(ok=False, msg=PW_MSG), 400
     vals["unifi_site"] = vals["unifi_site"] or "default"
     vals["unifi_verify"] = "true" if truthy(j.get("unifi_verify")) else "false"
     vals["log_presence"] = "true" if truthy(j.get("log_presence")) else "false"
@@ -594,18 +679,93 @@ def api_settings():
         vals["poll_interval"] = "300"
     if j.get("unifi_pass"):
         vals["unifi_pass"] = j["unifi_pass"]
-    old_host = cfg("unifi_host")
-    c = db()
-    for k, v in vals.items():
-        c.execute("insert or replace into settings values(?,?)", (k, v))
-    if truthy(j.get("reset")):  # andere Konsole: Abgleichdaten verwerfen, Log und Patchzuweisungen bleiben
-        c.execute("delete from snap"); c.execute("delete from meta where k in ('init','state','error')")
-        addlog(c, now(), "system", "", "NetDoc", f"UniFi-Konsole gewechselt: {old_host or '–'} → {vals['unifi_host']}")
-    else:
-        addlog(c, now(), "system", "", "NetDoc", f"UniFi-Einstellungen geändert ({vals['unifi_host']})")
-    c.commit(); c.close()
-    reset_unifi()
+    global U, GEN
+    with WLOCK:
+        old_host = cfg("unifi_host")
+        c = db()
+        for k, v in vals.items():
+            c.execute("insert or replace into settings values(?,?)", (k, v))
+        if truthy(j.get("reset")):  # andere Konsole: Abgleichdaten verwerfen, Log und Patchzuweisungen bleiben
+            c.execute("delete from snap"); c.execute("delete from meta where k in ('init','state','error')")
+            addlog(c, now(), "system", "", "NetDoc", f"UniFi-Konsole gewechselt: {old_host or '–'} → {vals['unifi_host']}")
+        else:
+            addlog(c, now(), "system", "", "NetDoc", f"UniFi-Einstellungen geändert ({vals['unifi_host']})")
+        c.commit(); c.close()
+        U = Unifi(); GEN += 1
     threading.Thread(target=poll, daemon=True).start()
+    return jsonify(ok=True)
+
+
+# ---------------------------------------------------------------- Update (ausgeführt von update.sh über systemd)
+def can_update():
+    return bool(shutil.which("systemctl")) and os.path.exists("/etc/systemd/system/" + UPD_UNIT)
+
+
+def update_state():
+    try:
+        with open(UPD_STATUS, encoding="utf-8") as fh:
+            state, msg = fh.read().strip().split("|", 1)
+    except (OSError, ValueError):
+        state, msg = "", ""
+    r = subprocess.run(["systemctl", "is-active", UPD_UNIT], capture_output=True, text=True, timeout=10)
+    if r.stdout.strip() in ("active", "activating"):
+        return "running", msg or "Update wird gestartet …"
+    if state == "running":
+        return "failed", "Update wurde unterbrochen, siehe: journalctl -u netdoc-update"
+    return state, msg
+
+
+def gh_api(path):
+    h = {"Accept": "application/vnd.github+json"}
+    if GH_TOKEN:
+        h["Authorization"] = f"Bearer {GH_TOKEN}"
+    r = requests.get(f"https://api.github.com/repos/{GH_REPO}/{path}", headers=h, timeout=15)
+    r.raise_for_status()
+    return r.json()
+
+
+def commit_info(c):
+    return {"sha": c["sha"][:7], "date": c["commit"]["committer"]["date"][:10], "msg": c["commit"]["message"].split("\n")[0]}
+
+
+@app.get("/api/update")
+def api_update_state():
+    state, msg = update_state() if can_update() else ("", "")
+    return jsonify(state=state, msg=msg)
+
+
+@app.post("/api/update/check")
+def api_update_check():
+    request.get_json()
+    try:
+        latest = gh_api(f"commits/{GH_BRANCH}")
+    except requests.exceptions.HTTPError as e:
+        code = e.response.status_code
+        hint = {403: "GitHub lehnt die Abfrage ab (Abfragelimit oder fehlende Rechte), bitte später erneut versuchen.",
+                404: f"Repo {GH_REPO} oder Branch {GH_BRANCH} nicht gefunden."}.get(code, f"GitHub antwortet mit Fehler {code}.")
+        return jsonify(ok=False, msg=hint)
+    except requests.exceptions.RequestException:
+        return jsonify(ok=False, msg="GitHub nicht erreichbar (Internetzugang prüfen).")
+    changes, newer = [], latest["sha"] != VERSION
+    if newer and VERSION:
+        try:
+            changes = [commit_info(c) for c in reversed(gh_api(f"compare/{VERSION}...{latest['sha']}")["commits"])][:20]
+        except (requests.exceptions.RequestException, KeyError):
+            pass  # installierter Stand auf GitHub unbekannt: nur die neueste Version zeigen
+    return jsonify(ok=True, newer=newer, latest=commit_info(latest), changes=changes or [commit_info(latest)])
+
+
+@app.post("/api/update/start")
+def api_update_start():
+    request.get_json()
+    if not can_update():
+        return jsonify(ok=False, msg="Diese Installation kann sich nicht selbst aktualisieren."), 400
+    if update_state()[0] != "running":
+        with open(UPD_STATUS, "w"):  # Ergebnis des letzten Updates verwerfen
+            pass
+        r = subprocess.run(["systemctl", "start", UPD_UNIT], capture_output=True, text=True, timeout=30)
+        if r.returncode:
+            return jsonify(ok=False, msg=f"Update konnte nicht gestartet werden: {r.stderr.strip()[:200]}"), 500
     return jsonify(ok=True)
 
 
@@ -614,8 +774,11 @@ def api_raw():
     p = request.args.get("path", "")
     if p not in ("stat/device", "stat/sta", "rest/networkconf", "rest/portconf"):
         abort(400)
-    with LOCK:
-        return jsonify(U.get(p))
+    try:
+        with LOCK:
+            return jsonify(U.get(p))
+    except Exception as e:
+        return jsonify(error=f"UniFi-Abfrage fehlgeschlagen: {str(e)[:300]}"), 502
 
 
 init_db()

@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="bar">
+ <h1 style="margin:0">Unbekannte Geräte</h1>
+ <input id="q" placeholder="Filtern …" style="flex:1;max-width:320px">
+ {% if devs %}<button class="pri" id="all">Alle angezeigten als bekannt markieren</button>{% endif %}
+</div>
+<p class="mut">Clients, die du noch nicht bestätigt hast, neueste zuerst. {{ known }} {{ 'Gerät ist' if known == 1 else 'Geräte sind' }} bereits als bekannt markiert.</p>
+<div class="card wrap">
+ <table id="t">
+  <thead><tr><th>Erstmals gesehen</th><th>Name</th><th>Hersteller</th><th>IP</th><th>MAC</th><th>Anschluss</th><th>Netz</th><th>Status</th><th></th></tr></thead>
+  <tbody>
+  {% for d in devs %}<tr data-mac="{{ d.mac }}"><td>{{ d.first }}</td><td>{{ d.name }}</td><td>{{ d.vendor or '–' }}</td><td>{{ d.ip or '–' }}</td>
+   <td>{{ d.mac }}{% if d.random %} <small>zufällige MAC</small>{% endif %}</td><td>{{ d.uplink }}</td><td>{{ d.network }}</td>
+   <td class="{{ 'up' if d.online else 'down' }}">{% if d.online %}online{% else %}offline, zuletzt gesehen {{ d.last }}{% endif %}</td><td><button type="button">Bekannt</button></td></tr>
+  {% else %}<tr><td colspan="9" class="mut">Keine unbekannten Geräte.</td></tr>{% endfor %}
+  </tbody>
+ </table>
+</div>
+<script>
+var rows=[].slice.call(document.querySelectorAll('#t tr[data-mac]')),all=document.getElementById('all');
+function send(macs,known){return fetch('/api/known',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({macs:macs,known:known})}).then(function(r){if(!r.ok)throw 0})}
+function fail(){alert('Speichern fehlgeschlagen')}
+rows.forEach(function(r){var b=r.querySelector('button');b.onclick=function(){var k=!r.dataset.known;
+ send([r.dataset.mac],k).then(function(){if(k)r.dataset.known='1';else delete r.dataset.known;r.style.opacity=k?.5:'';b.textContent=k?'Rückgängig':'Bekannt'}).catch(fail)}});
+document.getElementById('q').oninput=function(){var t=this.value.toLowerCase();rows.forEach(function(r){r.style.display=r.textContent.toLowerCase().indexOf(t)<0?'none':''})};
+if(all)all.onclick=function(){var m=rows.filter(function(r){return r.style.display!=='none'&&!r.dataset.known}).map(function(r){return r.dataset.mac});
+ if(m.length&&confirm(m.length+(m.length===1?' Gerät':' Geräte')+' als bekannt markieren?'))send(m,true).then(function(){location.reload()}).catch(fail)};
+</script>
+{% endblock %}

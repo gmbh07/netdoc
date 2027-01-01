@@ -1,5 +1,5 @@
 """NetDoc: Netzwerkdokumentation mit UniFi-Abfrage, Änderungslog und Patchpanel-Zuweisung."""
-import os, io, json, time, sqlite3, threading, ipaddress, hmac, shutil, subprocess
+import os, io, re, json, time, sqlite3, threading, ipaddress, hmac, shutil, subprocess
 from datetime import datetime
 from collections import defaultdict
 
@@ -64,7 +64,7 @@ GEN = 0                   # zählt bei jeder Änderung der Einstellungen hoch
 
 KIND = {"network": "Netzwerk", "device": "Gerät", "port": "Port", "client": "Client"}
 TRACK = {
-    "network": {"name": "Name", "vlan": "VLAN", "subnet": "Subnetz", "enabled": "Aktiv"},
+    "network": {"name": "Name", "vlan": "VLAN", "subnet": "Subnetz", "dhcp": "DHCP-Bereich", "enabled": "Aktiv"},
     "device": {"name": "Name", "model": "Modell", "ip": "IP", "version": "Firmware", "state": "Status"},
     "port": {"name": "Portname", "up": "Link", "speed": "Geschwindigkeit", "poe": "PoE",
              "profile": "Profil", "net": "Netz", "clients": "Geräte"},
@@ -92,6 +92,8 @@ def init_db():
     create table if not exists patch(panel_id int, port int, label text, sw_mac text, sw_port int, note text, primary key(panel_id,port));
     create table if not exists meta(k text primary key, v text);
     create table if not exists settings(k text primary key, v text);
+    create table if not exists ipres(ip text primary key, name text, mac text, note text);
+    create table if not exists known(mac text primary key, ts text);
     """)
     try:
         os.chmod(DB, 0o600)  # enthält das UniFi-Passwort
@@ -169,6 +171,10 @@ def collect(u):
         pcs = u.get("rest/portconf")
     except Exception:
         pcs = None  # Profile unbekannt: apply() behält die bisherigen
+    try:
+        users = u.get("rest/user")
+    except Exception:
+        users = None  # feste IPs unbekannt: poll() behält die bisherigen
     netname = {n["_id"]: n.get("name", "?") for n in nets}
     pcname = {p["_id"]: p.get("name", "") for p in pcs or []}
     devname = {d["mac"]: (d.get("name") or d.get("model") or d["mac"]) for d in devs}
@@ -183,7 +189,8 @@ def collect(u):
             vlan = "" if "vpn" in (n.get("purpose") or "") else "1"  # VPN-Netze haben kein VLAN
         out["network"][n["_id"]] = dict(
             name=n.get("name", "?"), vlan=vlan,
-            subnet=n.get("ip_subnet", ""), purpose=n.get("purpose", ""),
+            subnet=n.get("ip_subnet", ""), dhcp=f"{n['dhcpd_start']} – {n['dhcpd_stop']}"
+            if n.get("dhcpd_enabled") and n.get("dhcpd_start") and n.get("dhcpd_stop") else "", purpose=n.get("purpose", ""),
             enabled="ja" if n.get("enabled", True) else "nein")
 
     for d in devs:
@@ -217,13 +224,16 @@ def collect(u):
             conn = "WLAN"
             uplink = f"WLAN {c.get('essid', '')} @ {devname.get(c.get('ap_mac'), c.get('ap_mac', ''))}"
         out["client"][mac] = dict(name=name, ip=ip, mac=mac, conn=conn, uplink=uplink,
-                                  network=c.get("network", ""), sw_mac=swmac, sw_port=swport)
+                                  network=c.get("network", ""), vendor=c.get("oui", ""), sw_mac=swmac, sw_port=swport)
         pk = f"{swmac}/{swport}"
         if c.get("is_wired") and pk in out["port"]:
             out["port"][pk]["client_detail"].append({"name": name, "ip": ip, "mac": mac})
     for p in out["port"].values():
         p["client_detail"].sort(key=lambda x: x["name"].lower())
         p["clients"] = [x["name"] for x in p["client_detail"]]
+    out["fixed"] = None if users is None else {
+        x["fixed_ip"]: {"mac": x.get("mac", ""), "name": x.get("name") or x.get("hostname") or x.get("mac", "")}
+        for x in users if x.get("use_fixedip") and x.get("fixed_ip")}
     return out
 
 
@@ -278,8 +288,9 @@ def apply(c, snapshot):
                     addlog(c, ts, kind, key, label(kind, new), f"neu: {describe(kind, new)}")
                 continue
             od = json.loads(o["data"])
+            # Felder, die eine ältere NetDoc-Version noch nicht gespeichert hat, sind keine Änderung
             diffs = [f"{lab}: {fmt(od.get(k))} → {fmt(new.get(k))}"
-                     for k, lab in track.items() if od.get(k) != new.get(k)]
+                     for k, lab in track.items() if k in od and od[k] != new.get(k)]
             if diffs:
                 addlog(c, ts, kind, key, label(kind, new), "; ".join(diffs))
             if not o["active"] and (kind != "client" or presence):
@@ -324,6 +335,8 @@ def poll():
                     raise RuntimeError("Konsole lieferte keine Geräte, Abgleich übersprungen")
                 prev = getm(c, "state")
                 apply(c, snapshot)
+                if snapshot["fixed"] is not None:
+                    setm(c, "fixed", json.dumps(snapshot["fixed"]))
                 if prev == "error":
                     addlog(c, now(), "system", "", "NetDoc", "UniFi-Abfrage wieder erfolgreich")
                 setm(c, "last_ok", now()); setm(c, "state", "ok"); setm(c, "error", "")
@@ -377,8 +390,8 @@ def link_text(d):
 
 def sec_networks():
     d = sorted([x[0] for x in rows("network") if x[1]], key=lambda n: int(n["vlan"]) if n["vlan"].isdigit() else 9999)
-    return {"sheet": "Netzwerke", "title": "Netzwerke / VLANs", "cols": ["Name", "VLAN", "Subnetz", "Zweck", "Aktiv"],
-            "rows": [[n["name"], n["vlan"] or "–", n["subnet"], n["purpose"], n["enabled"]] for n in d]}
+    return {"sheet": "Netzwerke", "title": "Netzwerke / VLANs", "cols": ["Name", "VLAN", "Subnetz", "DHCP-Bereich", "Zweck", "Aktiv"],
+            "rows": [[n["name"], n["vlan"] or "–", n["subnet"], n.get("dhcp") or "–", n["purpose"], n["enabled"]] for n in d]}
 
 
 def sec_devices():
@@ -388,10 +401,11 @@ def sec_devices():
 
 
 def sec_clients():
-    d = sorted(rows("client"), key=lambda x: ipkey(x[0]["ip"]))
+    d, known = sorted(rows("client"), key=lambda x: ipkey(x[0]["ip"])), known_macs()
     return {"sheet": "Clients", "title": "Clients (zuletzt bekannt)",
-            "cols": ["Name", "IP", "MAC", "Verbindung", "Anschluss", "Netz", "Zuletzt gesehen", "Status"],
-            "rows": [[c["name"], c["ip"], c["mac"], c["conn"], c["uplink"], c["network"], ls, "online" if a else "offline"]
+            "cols": ["Name", "IP", "MAC", "Hersteller", "Verbindung", "Anschluss", "Netz", "Zuletzt gesehen", "Status", "Bekannt"],
+            "rows": [[c["name"], c["ip"], c["mac"], c.get("vendor", ""), c["conn"], c["uplink"], c["network"], ls,
+                      "online" if a else "offline", "ja" if c["mac"] in known else "nein"]
                      for c, a, _, ls in d]}
 
 
@@ -487,8 +501,132 @@ def sec_patch():
     return out
 
 
+# ---------------------------------------------------------------- IP-Übersicht, bekannte Geräte
+IP_STATE = {"conflict": "Konflikt", "online": "online", "offline": "offline", "dhcp": "frei (DHCP)", "free": "frei"}
+GRID_MAX = 1024  # Adressen, bis zu denen ein Netz als Raster erscheint (/22)
+
+
+def ipint(s):
+    try:
+        return int(ipaddress.IPv4Address(s))
+    except ValueError:
+        return None
+
+
+def ipstr(n):
+    return str(ipaddress.IPv4Address(n))
+
+
+def known_macs():
+    c = db(); r = {x["mac"] for x in c.execute("select mac from known")}; c.close()
+    return r
+
+
+def unknown_clients():
+    known = known_macs()
+    return [{**d, "online": bool(a), "first": fs, "last": ls, "random": len(d["mac"]) > 1 and d["mac"][1].lower() in "26ae"}
+            for d, a, fs, ls in sorted(rows("client"), key=lambda x: (x[2], x[3]), reverse=True) if d["mac"] not in known]
+
+
+def ip_entry(n, holders, res, fixed, gateway):
+    """Eine belegte Adresse: Gerät laut letzter Abfrage, feste IP in UniFi, eigene Reservierung."""
+    on = [h for h in holders if h["online"]]
+    main = max(on or holders, key=lambda h: h["seen"], default=None)
+    macs, conflicts, notes = {h["mac"] for h in on}, [], []
+    if len(macs) > 1:
+        conflicts.append("mehrere Geräte: " + ", ".join(f"{h['name']} ({h['mac']})" for h in on))
+    for src, r in (("reserviert für", res), ("feste IP in UniFi für", fixed)):
+        if r and r["mac"] and macs - {r["mac"]}:
+            conflicts.append(f"{src} {r['name']} ({r['mac']}), verwendet von " + ", ".join(f"{h['name']} ({h['mac']})" for h in on if h["mac"] != r["mac"]))
+    own = res or fixed or {}
+    state = "conflict" if conflicts else "online" if on else "fixed" if own or gateway else "offline"
+    status = ("reserviert" if res else "feste IP" if fixed else "Gateway") if state == "fixed" else IP_STATE[state]
+    if gateway and status != "Gateway":
+        notes.append("Gateway")
+    if fixed:
+        notes.append("feste IP in UniFi")
+    if res and main and res["name"] != main["name"]:
+        notes.append(f"reserviert: {res['name']}")
+    elif res and status != "reserviert":
+        notes.append("reserviert")
+    if res and res["note"]:
+        notes.append(res["note"])
+    return dict(n=n, ip=ipstr(n), state=state, status=status, name=main["name"] if main else own.get("name") or "Gateway",
+                mac=main["mac"] if main else own.get("mac", ""), vendor=main["vendor"] if main else "", where=main["where"] if main else "",
+                seen=main["seen"] if main else "", conflicts=conflicts, notes=notes)
+
+
+def ip_nets():
+    """Alle IPv4-Netze aus UniFi (ohne VPN) mit ihren belegten Adressen."""
+    c = db()
+    res = {ipint(r["ip"]): dict(r) for r in c.execute("select * from ipres")}
+    fixed = {ipint(ip): v for ip, v in json.loads(getm(c, "fixed") or "{}").items()}
+    nets = [(r["key"], json.loads(r["data"])) for r in c.execute("select key,data from snap where kind='network' and active=1")]
+    c.close()
+    holders = defaultdict(list)
+    for kind in ("device", "client"):
+        for d, a, _, seen in rows(kind):
+            n = ipint(d["ip"])
+            if n is not None:
+                holders[n].append(dict(name=d["name"], mac=d["mac"], vendor=d.get("vendor") or d.get("model", ""), seen=seen,
+                                       where=d.get("uplink") or d.get("type", ""), online=bool(a) and d.get("state", "online") == "online"))
+    out = []
+    for key, d in nets:
+        try:
+            iface = ipaddress.IPv4Interface(d["subnet"])
+        except ValueError:
+            continue
+        net, small = iface.network, iface.network.prefixlen >= 31
+        if "vpn" in d["purpose"] or net.prefixlen == 32:
+            continue
+        lo, hi, gw = int(net.network_address), int(net.broadcast_address), int(iface.ip)
+        first, last = (lo, hi) if small else (lo + 1, hi - 1)
+        a, b = (ipint(x) for x in d["dhcp"].split(" – ")) if d.get("dhcp") else (None, None)
+        pool = range(max(a, first), min(b, last) + 1) if a and b else range(0)
+        used = {n: ip_entry(n, holders.get(n, []), res.get(n), fixed.get(n), n == gw)
+                for n in sorted({*holders, *res, *fixed, gw} - {None}) if first <= n <= last}
+        for n, e in used.items():
+            if n in pool and n in res and n not in fixed:
+                e["notes"].append("liegt im DHCP-Bereich, UniFi kann sie anderweitig vergeben")
+        nxt = first
+        while nxt <= last and (nxt in used or nxt in pool):
+            nxt = pool[-1] + 1 if nxt in pool else nxt + 1
+        in_pool = sum(1 for n in used if n in pool)
+        out.append(dict(key=key, name=d["name"], vlan=d["vlan"], subnet=str(net), dhcp=d.get("dhcp", ""), lo=lo, hi=hi, first=first, last=last,
+                        pool=pool, used=used, online=sum(1 for e in used.values() if e["state"] in ("online", "conflict")),
+                        conflicts=[e for e in used.values() if e["conflicts"]], pool_used=in_pool,
+                        free=last - first + 1 - len(pool) - (len(used) - in_pool), next=ipstr(nxt) if nxt <= last else ""))
+    return sorted(out, key=lambda x: (int(x["vlan"]) if x["vlan"].isdigit() else 9999, x["lo"]))
+
+
+def ip_grid(net):
+    """Zellen des Rasters in Blöcken zu 256 Adressen, None bei zu großen Netzen."""
+    if net["hi"] - net["lo"] + 1 > GRID_MAX:
+        return None
+    blocks = defaultdict(list)
+    for n in range(net["lo"], net["hi"] + 1):
+        e = net["used"].get(n)
+        if not net["first"] <= n <= net["last"]:
+            state, text = "none", "Netzadresse" if n == net["lo"] else "Broadcast"
+        elif e:
+            state = e["state"]
+            text = " · ".join(x for x in [e["status"], e["name"], e["mac"], e["where"], *e["conflicts"], *e["notes"]] if x)
+        else:
+            state = "dhcp" if n in net["pool"] else "free"
+            text = IP_STATE[state]
+        blocks[n >> 8].append(dict(ip=ipstr(n), last=n & 255, state=state, text=text))
+    return [(ipstr(k << 8).rsplit(".", 1)[0], v) for k, v in blocks.items()]
+
+
+def sec_ips():
+    return [{"sheet": "IP-Adressen", "title": f"IP-Adressen: {n['name']} ({n['subnet']})",
+             "cols": ["IP", "Status", "Name", "MAC", "Hersteller / Modell", "Anschluss", "Zuletzt gesehen", "Hinweis"],
+             "rows": [[e["ip"], e["status"], e["name"], e["mac"], e["vendor"], e["where"], e["seen"],
+                       "; ".join(e["conflicts"] + e["notes"])] for e in n["used"].values()]} for n in ip_nets()]
+
+
 def all_sections(full_log=False):
-    return sec_patch() + [sec_networks(), sec_devices()] + sec_switches() + [sec_clients(), sec_log(full_log, 40)]
+    return sec_patch() + [sec_networks()] + sec_ips() + [sec_devices()] + sec_switches() + [sec_clients(), sec_log(full_log, 40)]
 
 
 # ---------------------------------------------------------------- Web
@@ -515,7 +653,22 @@ def ctx():
 def index():
     c = db(); lg = c.execute("select * from log order by id desc limit 15").fetchall(); c.close()
     counts = {KIND[k]: sum(1 for x in rows(k) if x[1]) for k in KIND}
-    return render_template("index.html", log=lg, counts=counts, KIND=KIND)
+    return render_template("index.html", log=lg, counts=counts, KIND=KIND, unknown=len(unknown_clients()),
+                           conflicts=sum(len(n["conflicts"]) for n in ip_nets()))
+
+
+@app.route("/ip")
+def ip_page():
+    nets = ip_nets()
+    cur = next((n for n in nets if n["key"] == request.args.get("net")), nets[0] if nets else None)
+    c = db(); res = {r["ip"]: dict(r) for r in c.execute("select * from ipres")}; c.close()
+    lost = [r for ip, r in sorted(res.items(), key=lambda x: ipkey(x[0])) if not any(n["first"] <= ipint(ip) <= n["last"] for n in nets)]
+    return render_template("ip.html", nets=nets, cur=cur, grid=ip_grid(cur) if cur else None, res=res, lost=lost)
+
+
+@app.route("/unknown")
+def unknown_page():
+    return render_template("unknown.html", devs=unknown_clients(), known=len(known_macs()))
 
 
 @app.route("/patch")
@@ -616,6 +769,44 @@ def api_panel():
     return jsonify(ok=True)
 
 
+@app.post("/api/ip")
+def api_ip():
+    j = request.get_json()
+    n = ipint(str(j.get("ip", "")).strip())
+    if n is None:
+        return jsonify(ok=False, msg="Keine gültige IPv4-Adresse."), 400
+    c = db()
+    if j.get("action") == "delete":
+        c.execute("delete from ipres where ip=?", (ipstr(n),)); c.commit(); c.close()
+        return jsonify(ok=True)
+    c.close()
+    name = str(j.get("name") or "").strip()[:60]
+    mac = str(j.get("mac") or "").strip().lower().replace("-", ":")
+    if not name:
+        return jsonify(ok=False, msg="Bitte eine Bezeichnung angeben."), 400
+    if mac and not re.fullmatch(r"([0-9a-f]{2}:){5}[0-9a-f]{2}", mac):
+        return jsonify(ok=False, msg="MAC-Adresse bitte als aa:bb:cc:dd:ee:ff angeben."), 400
+    if not any(x["first"] <= n <= x["last"] for x in ip_nets()):
+        return jsonify(ok=False, msg="Die Adresse liegt in keinem bekannten Netz."), 400
+    c = db()
+    c.execute("insert or replace into ipres(ip,name,mac,note) values(?,?,?,?)", (ipstr(n), name, mac, str(j.get("note") or "").strip()[:200]))
+    c.commit(); c.close()
+    return jsonify(ok=True)
+
+
+@app.post("/api/known")
+def api_known():
+    j = request.get_json()
+    macs = [(str(m),) for m in j.get("macs") or []]
+    c = db()
+    if truthy(j.get("known")):
+        c.executemany("insert or ignore into known(mac,ts) values(?,?)", [(m, now()) for m, in macs])
+    else:
+        c.executemany("delete from known where mac=?", macs)
+    c.commit(); c.close()
+    return jsonify(ok=True)
+
+
 SET_KEYS = ["unifi_host", "unifi_user", "unifi_site", "unifi_verify", "poll_interval", "log_presence"]
 
 
@@ -686,7 +877,7 @@ def api_settings():
         for k, v in vals.items():
             c.execute("insert or replace into settings values(?,?)", (k, v))
         if truthy(j.get("reset")):  # andere Konsole: Abgleichdaten verwerfen, Log und Patchzuweisungen bleiben
-            c.execute("delete from snap"); c.execute("delete from meta where k in ('init','state','error')")
+            c.execute("delete from snap"); c.execute("delete from meta where k in ('init','state','error','fixed')")
             addlog(c, now(), "system", "", "NetDoc", f"UniFi-Konsole gewechselt: {old_host or '–'} → {vals['unifi_host']}")
         else:
             addlog(c, now(), "system", "", "NetDoc", f"UniFi-Einstellungen geändert ({vals['unifi_host']})")
@@ -772,7 +963,7 @@ def api_update_start():
 @app.get("/api/raw")
 def api_raw():
     p = request.args.get("path", "")
-    if p not in ("stat/device", "stat/sta", "rest/networkconf", "rest/portconf"):
+    if p not in ("stat/device", "stat/sta", "rest/networkconf", "rest/portconf", "rest/user"):
         abort(400)
     try:
         with LOCK:

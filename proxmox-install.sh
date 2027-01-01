@@ -5,6 +5,7 @@
 #
 # Neuinstallation:   bash proxmox-install.sh
 # Update:            bash proxmox-install.sh update <CTID>
+# Ohne lokale Datei: bash -c "$(curl -fsSL https://raw.githubusercontent.com/gmbh07/netdoc/main/proxmox-install.sh)" -- update <CTID>
 #
 # Ohne Eingabemaske (Automatisierung): NONINTERACTIVE=1 und Werte per Umgebungsvariable vorgeben:
 #   CTID CT_HOSTNAME STORAGE TEMPLATE_STORAGE DISK RAM CORES BRIDGE CT_IP(dhcp|a.b.c.d/24) CT_GW CT_DNS VLAN CT_PASSWORD
@@ -64,6 +65,20 @@ yesno() {    # yesno "Frage"  -> 0 = ja
 }
 info() { if [ "$USE_WT" = 1 ]; then whiptail --title "$TITLE" --msgbox "$1" 14 72; else echo -e "$1"; fi; }
 
+json_esc() { local v="${1//\\/\\\\}"; printf '%s' "${v//\"/\\\"}"; }   # Text für einen JSON-String
+env_line() {  # env_line NAME WERT -> Zeile für systemd-EnvironmentFile, Sonderzeichen bleiben erhalten
+  local v="${2//\\/\\\\}"; v="${v//\"/\\\"}"; v="${v//\$/\\\$}"; v="${v//\`/\\\`}"
+  printf '%s="%s"\n' "$1" "$v"
+}
+wait_net() {  # $1 = CTID, wartet bis zu 2 Minuten auf Netzwerk und DNS im Container
+  local i
+  for i in $(seq 1 60); do
+    pct exec "$1" -- getent hosts github.com >/dev/null 2>&1 && return 0
+    sleep 2
+  done
+  return 1
+}
+
 # ---------------------------------------------------------------- Download + Installation im Container
 fetch_and_install() {  # $1 = CTID
   pct exec "$1" -- env GH_TOKEN="$GH_TOKEN" GH_REPO="$GH_REPO" GH_BRANCH="$GH_BRANCH" bash -euo pipefail -c '
@@ -87,6 +102,7 @@ if [ "${1:-}" = "update" ]; then
   CTID="${2:-${CTID:-}}"
   [ -n "$CTID" ] || die "Aufruf: bash proxmox-install.sh update <CTID>"
   pct status "$CTID" | grep -q running || pct start "$CTID"
+  wait_net "$CTID" || die "Container $CTID hat keine Netzwerkverbindung."
   say "Aktualisiere NetDoc in CT $CTID …"
   fetch_and_install "$CTID"
   pct exec "$CTID" -- systemctl restart netdoc
@@ -153,13 +169,14 @@ if [ "$INTERACTIVE" = 1 ]; then
     ask   UNIFI_USER "UniFi lokaler Benutzer (nur Lesezugriff auf Network)" "$UNIFI_USER"
     askpw UNIFI_PASS "Passwort dieses Benutzers"
     code="$(curl -ks -o /dev/null -w '%{http_code}' --max-time 10 -X POST -H 'Content-Type: application/json' \
-            -d "$(printf '{"username":"%s","password":"%s"}' "${UNIFI_USER//\"/\\\"}" "${UNIFI_PASS//\"/\\\"}")" \
+            -d "$(printf '{"username":"%s","password":"%s"}' "$(json_esc "$UNIFI_USER")" "$(json_esc "$UNIFI_PASS")")" \
             "${UNIFI_HOST%/}/api/auth/login" || true)"
     if [ "$code" = 200 ]; then say "UniFi-Anmeldung erfolgreich getestet."; break; fi
     yesno "Anmeldetest an der UniFi-Konsole fehlgeschlagen (HTTP $code).\n\nTrotzdem fortfahren? Bei „Nein“ kannst du die Daten erneut eingeben." && break
   done
   ask UI_USER "Webinterface-Login: Benutzername (leer = kein Passwortschutz)" "$UI_USER"
-  [ -n "$UI_USER" ] && askpw UI_PASS "Webinterface-Login: Passwort"
+  UI_PASS=""
+  while [ -n "$UI_USER" ] && [ -z "$UI_PASS" ]; do askpw UI_PASS "Webinterface-Login: Passwort (darf nicht leer sein)"; done
 
   # 4) Zusammenfassung
   net_txt="$CT_IP"; [ "$CT_IP" != dhcp ] && net_txt="$CT_IP, GW $CT_GW"
@@ -167,6 +184,7 @@ if [ "$INTERACTIVE" = 1 ]; then
 fi
 
 # ---------------------------------------------------------------- Prüfungen
+[ -z "$UI_USER" ] || [ -n "$UI_PASS" ] || die "UI_USER ist gesetzt, UI_PASS aber leer: Das Webinterface wäre ungeschützt."
 pct status "$CTID" >/dev/null 2>&1 && die "CT $CTID existiert bereits (andere CTID wählen oder 'update' verwenden)."
 if ! pvesm status --content rootdir | awk 'NR>1{print $1}' | grep -qx "$STORAGE"; then
   alt="$(pvesm status --content rootdir | awk 'NR>1{print $1; exit}')"
@@ -196,25 +214,21 @@ pct create "$CTID" "$TEMPLATE_STORAGE:vztmpl/$TEMPLATE" \
 pct start "$CTID"
 
 say "Warte auf Netzwerk im Container …"
-for i in $(seq 1 60); do
-  pct exec "$CTID" -- getent hosts github.com >/dev/null 2>&1 && break
-  sleep 2
-  [ "$i" = 60 ] && die "Container hat keine Netzwerkverbindung (IP/Gateway/DNS/VLAN prüfen). Container $CTID bleibt zur Analyse bestehen."
-done
+wait_net "$CTID" || die "Container hat keine Netzwerkverbindung (IP/Gateway/DNS/VLAN prüfen). Container $CTID bleibt zur Analyse bestehen."
 
 # Startwerte ablegen, install.sh überschreibt die Datei nicht. Spätere Änderungen erfolgen im Webinterface.
 tmp="$(mktemp)"
-cat > "$tmp" <<EOF
-UNIFI_HOST=$UNIFI_HOST
-UNIFI_USER=$UNIFI_USER
-UNIFI_PASS=$UNIFI_PASS
-UNIFI_SITE=default
-UNIFI_VERIFY=false
-POLL_INTERVAL=$POLL_INTERVAL
-LOG_PRESENCE=false
-UI_USER=$UI_USER
-UI_PASS=$UI_PASS
-EOF
+{
+  env_line UNIFI_HOST "$UNIFI_HOST"
+  env_line UNIFI_USER "$UNIFI_USER"
+  env_line UNIFI_PASS "$UNIFI_PASS"
+  env_line UNIFI_SITE default
+  env_line UNIFI_VERIFY false
+  env_line POLL_INTERVAL "$POLL_INTERVAL"
+  env_line LOG_PRESENCE false
+  env_line UI_USER "$UI_USER"
+  env_line UI_PASS "$UI_PASS"
+} > "$tmp"
 pct push "$CTID" "$tmp" /etc/netdoc.env --perms 600
 rm -f "$tmp"
 
@@ -224,5 +238,5 @@ fetch_and_install "$CTID"
 IP="$(pct exec "$CTID" -- hostname -I | awk '{print $1}')"
 MSG="NetDoc läuft unter  http://$IP:8080"
 [ -n "$UNIFI_HOST" ] || MSG="$MSG\n\nUniFi-Konsole noch eintragen: Webinterface → Einstellungen."
-MSG="$MSG\n\nUpdate später:  bash proxmox-install.sh update $CTID"
+MSG="$MSG\n\nUpdate später auf dem Proxmox-Host:\nbash -c \"\$(curl -fsSL https://raw.githubusercontent.com/$GH_REPO/$GH_BRANCH/proxmox-install.sh)\" -- update $CTID"
 say "Fertig."; info "$MSG"; echo -e "$MSG"

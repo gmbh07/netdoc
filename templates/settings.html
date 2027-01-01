@@ -8,7 +8,8 @@
   @media(max-width:560px){.row{grid-template-columns:1fr}}
  </style>
  <p class="mut">Hier kannst du die Konsole (z. B. UDM Pro Max) erstmals eintragen, ändern oder auf eine andere umstellen.
-  Das Passwort wird nie angezeigt. Ein leeres Feld lässt das gespeicherte Passwort unverändert.</p>
+  Das Passwort wird nie angezeigt. Ein leeres Feld lässt das gespeicherte Passwort unverändert.
+  Bei einer neuen Adresse muss es erneut eingegeben werden.</p>
  <div class="row"><label for="unifi_host">Adresse der Konsole</label><input type="text" id="unifi_host" value="{{ v.unifi_host }}" placeholder="https://192.168.1.1"></div>
  <div class="row"><label for="unifi_user">Lokaler Benutzer</label><input type="text" id="unifi_user" value="{{ v.unifi_user }}" autocomplete="off"></div>
  <div class="row"><label for="unifi_pass">Passwort</label><input type="password" id="unifi_pass" autocomplete="new-password" placeholder="{{ '(gespeichert, leer lassen = unverändert)' if has_pw else 'Passwort eingeben' }}"></div>
@@ -31,7 +32,7 @@ var m=document.getElementById('msg');
 document.getElementById('test').onclick=function(){m.textContent='Teste …';m.className='mut';
  post('/api/settings/test',vals()).then(function(r){m.textContent=r.msg;m.className=r.ok?'up':'err'}).catch(function(){m.textContent='Test fehlgeschlagen';m.className='err'})};
 document.getElementById('f').onsubmit=function(e){e.preventDefault();m.textContent='Speichere …';m.className='mut';
- post('/api/settings',vals()).then(function(){m.textContent='Gespeichert. Erste Abfrage läuft, Status oben rechts.';m.className='up';document.getElementById('unifi_pass').value='';document.getElementById('reset').checked=false})
+ post('/api/settings',vals()).then(function(r){if(!r.ok){m.textContent=r.msg;m.className='err';return}m.textContent='Gespeichert. Erste Abfrage läuft, Status oben rechts.';m.className='up';document.getElementById('unifi_pass').value='';document.getElementById('reset').checked=false})
  .catch(function(){m.textContent='Speichern fehlgeschlagen';m.className='err'})};
 </script>
 {% endblock %}

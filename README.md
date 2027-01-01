@@ -17,8 +17,7 @@ Auf der Proxmox-Shell (als root):
 ```
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/gmbh07/netdoc/main/proxmox-install.sh)"
 ```
-Beim Token-Prompt einfach Enter drücken (nur nötig, falls das Repo wieder privat gestellt wird: dann `GH_TOKEN`
-mit Lesezugriff „Contents: Read-only“ setzen).
+Nur falls das Repo wieder privat gestellt wird: Umgebungsvariable `GH_TOKEN` mit Lesezugriff „Contents: Read-only“ setzen.
 
 Eine Eingabemaske führt durch die Einrichtung (alles vorbelegt, Enter übernimmt den Vorschlag):
 - **Ressourcen:** Container-ID, Hostname, CPU-Kerne, RAM, Disk, Storage (Auswahl)
@@ -33,7 +32,7 @@ Nach der Installation zeigt das Skript die Adresse an.
 
 Update auf die neueste Version (Zugangsdaten und Datenbank bleiben erhalten):
 ```
-bash proxmox-install.sh update <CTID>
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/gmbh07/netdoc/main/proxmox-install.sh)" -- update <CTID>
 ```
 
 ### Variante A: LXC ohne Docker (ressourcenschonend)
